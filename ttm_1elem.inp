@@ -1,0 +1,46 @@
+*Heading
+ Case Study 2B: 1-Element DC2D4 Adiabatic Gold Two-Temperature Model (UMATHT)
+** Units: mm - tonne - ps - mJ - K
+**
+*Node
+ 1, 0.0, 0.0
+ 2, 1.0, 0.0
+ 3, 1.0, 1.0
+ 4, 0.0, 1.0
+**
+*Element, type=DC2D4
+ 1, 1, 2, 3, 4
+**
+*Elset, elset=EL_GOLD
+ 1,
+*Nset, nset=ALL_NODES, generate
+ 1, 4, 1
+**
+*Solid Section, elset=EL_GOLD, material=MAT_GOLD_TTM
+ 1.0,
+**
+*Material, name=MAT_GOLD_TTM
+*Density
+ 1.93E-8,
+*Depvar
+ 2,
+*User Material, type=thermal, constants=9
+ 7.0E-5, 2.50, 0.025, 3.0E-12, 1.93E-8, 3000.0, 0.0, 0.5,
+ 0.1,
+**
+*Initial Conditions, type=TEMPERATURE
+ ALL_NODES, 300.0
+**
+*Step, name=TTMStep
+*Heat Transfer
+ 1.0, 20.0, 1.0E-5, 1.0,
+*Output, field
+*Node Output
+ NT,
+*Element Output
+ TEMP, HFL, SDV
+*Node Print, nset=ALL_NODES, frequency=1
+ NT11,
+*El Print, elset=EL_GOLD, frequency=1
+ TEMP, SDV
+*End Step

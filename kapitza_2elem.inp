@@ -1,0 +1,78 @@
+*Heading
+ Case Study 2A: 2-Element DC2D4 Steady-State Heat Conduction with Kapitza Interface
+** Units: mm - tonne - s - mW - K
+**
+*Node
+ 1, 0.0, 0.0
+ 2, 1.0, 0.0
+ 3, 2.0, 0.0
+ 4, 0.0, 1.0
+ 5, 1.0, 1.0
+ 6, 2.0, 1.0
+ 7, 1.0, 0.0
+ 8, 1.0, 1.0
+**
+*Element, type=DC2D4
+ 1, 1, 2, 5, 4
+ 2, 7, 3, 6, 8
+**
+*Elset, elset=EL_INC
+ 1,
+*Elset, elset=EL_MAT
+ 2,
+*Elset, elset=ALL_ELEMS
+ 1, 2
+*Nset, nset=LEFT_EDGE
+ 1, 4
+*Nset, nset=RIGHT_EDGE
+ 3, 6
+*Nset, nset=INT_INC
+ 2, 5
+*Nset, nset=INT_MAT
+ 7, 8
+*Nset, nset=ALL_NODES, generate
+ 1, 8, 1
+**
+*Solid Section, elset=EL_INC, material=MAT_INCLUSION
+ 1.0,
+*Solid Section, elset=EL_MAT, material=MAT_MATRIX
+ 1.0,
+**
+*Surface, type=ELEMENT, name=SURF_INC
+ 1, S2
+*Surface, type=ELEMENT, name=SURF_MAT
+ 2, S4
+**
+*Material, name=MAT_INCLUSION
+*Conductivity
+ 4.0,
+*Material, name=MAT_MATRIX
+*Conductivity
+ 2.0,
+**
+*Surface Interaction, name=KAPITZA_INT
+ 1.0,
+*Gap Conductance, USER
+**
+*Contact Pair, interaction=KAPITZA_INT, type=SURFACE TO SURFACE
+ SURF_INC, SURF_MAT
+**
+*Initial Conditions, type=TEMPERATURE
+ ALL_NODES, 300.0
+**
+*Step, name=HeatStep
+*Heat Transfer, steady state
+ 1.0, 1.0, 1.0E-5, 1.0,
+*Boundary
+ LEFT_EDGE, 11, 11, 400.0
+ RIGHT_EDGE, 11, 11, 300.0
+*Output, field
+*Node Output
+ NT, RFL
+*Element Output
+ HFL,
+*Node Print, nset=ALL_NODES, frequency=1
+ NT11, RFL11
+*El Print, elset=ALL_ELEMS, frequency=1
+ HFL,
+*End Step
