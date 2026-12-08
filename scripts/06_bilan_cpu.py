@@ -10,7 +10,7 @@ import os, re
 
 def lire_dat(nom):
     res = dict(cpu='', wall='', noeuds='', elements='')
-    fic = nom + '.dat'
+    fic = 'results/' + nom + '.dat'
     if not os.path.exists(fic):
         return res
     for ligne in open(fic):
@@ -29,7 +29,7 @@ def lire_dat(nom):
     return res
 
 def lire_sta(nom):
-    fic = nom + '.sta'
+    fic = 'results/' + nom + '.sta'
     if not os.path.exists(fic):
         return '', ''
     n, statut = 0, 'inconnu'
@@ -43,9 +43,9 @@ def lire_sta(nom):
             statut = 'ECHEC'
     return str(n), statut
 
-lignes = open('etude_param.csv').read().strip().split('\n')
+lignes = open('param_study.csv').read().strip().split('\n')
 entete = lignes[0]
-out = open('bilan_cpu.csv', 'w')
+out = open('cpu_study.csv', 'w')
 out.write(entete + ';noeuds;elements_dat;increments;statut;cpu_s;wall_s\n')
 print('%-18s %8s %10s %10s %8s' % ('job', 'elem', 'incr', 'CPU(s)', 'statut'))
 for l in lignes[1:]:
@@ -57,4 +57,4 @@ for l in lignes[1:]:
     print('%-18s %8s %10s %10s %8s' % (nom, d['elements'], ninc,
                                        d['cpu'], statut))
 out.close()
-print('-> bilan_cpu.csv')
+print('-> cpu_study.csv')
