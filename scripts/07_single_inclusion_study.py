@@ -191,9 +191,9 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
 
         cp = m.ContactProperty('Kapitza_Prop')
         cp.ThermalConductance(
-            definition=TABULAR, clearanceDependency=ON,
-            pressureDependency=OFF, temperatureDependency=OFF,
-            tabularData=((gk_(G_KAPITZA), 0.0), (0.0, 1.0)))
+            definition=TABULAR, clearanceDependence=ON,
+            pressureDependence=OFF, temperatureDependence=OFF,
+            table=((gk_(G_KAPITZA), 0.0), (0.0, 1.0)))
         m.SurfaceToSurfaceContactStd(
             name='Kapitza_Int', createStepName='Initial',
             main=a.surfaces['Surf_Mat_Int'],
