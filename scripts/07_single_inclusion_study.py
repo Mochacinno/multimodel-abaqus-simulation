@@ -193,7 +193,7 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
         cp.ThermalConductance(
             definition=TABULAR, clearanceDependence=ON,
             pressureDependence=OFF, temperatureDependence=OFF,
-            table=((gk_(G_KAPITZA), 0.0), (0.0, 1.0)))
+            table=((gk_(G_KAPITZA), 0.0), (gk_(G_KAPITZA), 0.5), (0.0, 1.0)))
         m.SurfaceToSurfaceContactStd(
             name='Kapitza_Int', createStepName='Initial',
             main=a.surfaces['Surf_Mat_Int'],
@@ -224,8 +224,9 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
                        initialInc=t_(1e-12), minInc=t_(1e-18),
                        maxInc=t_(t_diff / 50.0), deltmx=2.0)
     m.HeatTransferStep(name='HOMOG_X', previous='DIFFUSION',
-                       response=STEADY_STATE, maxNumInc=100,
-                       initialInc=1.0, minInc=1e-5, maxInc=1.0)
+                       response=STEADY_STATE, timePeriod=1.0,
+                       maxNumInc=10, initialInc=1.0,
+                       minInc=1e-5, maxInc=1.0)
 
     # --- Gaussian BodyHeatFlux for non-TTM (Fourier) cases
     if not use_ttm:
@@ -263,6 +264,8 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
     else:
         m.FieldOutputRequest(name='F-Output-1', createStepName='TTM',
                              variables=vars_, numIntervals=25)
+    m.fieldOutputRequests['F-Output-1'].setValuesInStep(
+        stepName='HOMOG_X', numIntervals=1)
 
     # --- Job
     if nom in mdb.jobs.keys():

@@ -21,19 +21,19 @@ Consider the exact same $2\text{ mm} \times 1\text{ mm}$ domain from Case Study 
 In Case Study 1 (`CPE4R`), Element 1 and Element 2 shared Nodes 2 and 5 along $x = 1\text{ mm}$ because displacements were continuous. Here, Kapitza resistance causes a temperature jump $\Delta T_K = T_l - T_m \neq 0$ across $x = 1\text{ mm}$. Therefore, the interface nodes **must be split (duplicated)**, giving **8 nodes** (each with 1 thermal DOF, `NT11`):
 
 ```text
-  Node 4 (0,1)       Node 5 (1,1) | Node 8 (1,1)       Node 6 (2,1)
+  Node 4 (0,1)       Node 3 (1,1) | Node 8 (1,1)       Node 7 (2,1)
        o------------------o       |       o------------------o
        |                  |       |       |                  |
        |    Element 1     |  G_K  |       |    Element 2     |
        |   (Inclusion)    | <===> |       |     (Matrix)     |
        |       k_1        |       |       |       k_2        |
        o------------------o       |       o------------------o
-  Node 1 (0,0)       Node 2 (1,0) | Node 7 (1,0)       Node 3 (2,0)
+  Node 1 (0,0)       Node 2 (1,0) | Node 5 (1,0)       Node 6 (2,0)
 ```
 
-* **Element 1 connectivity (CCW):** $(1, 2, 5, 4)$ — right face at $x = 1\text{ mm}$ is **Face 2 (`S2`)**.
-* **Element 2 connectivity (CCW):** $(7, 3, 6, 8)$ — left face at $x = 1\text{ mm}$ is **Face 4 (`S4`)**.
-* Coincident interface pairs at $x = 1\text{ mm}$: Node 2 $\leftrightarrow$ Node 7 ($y = 0$) and Node 5 $\leftrightarrow$ Node 8 ($y = 1$).
+* **Element 1 connectivity (CCW):** $(1, 2, 3, 4)$ — matches the bilinear shape function ordering; right face at $x = 1\text{ mm}$ is **Face 2 (`S2`)**.
+* **Element 2 connectivity (CCW):** $(5, 6, 7, 8)$ — matches the bilinear shape function ordering; left face at $x = 1\text{ mm}$ is **Face 4 (`S4`)**.
+* Coincident interface pairs at $x = 1\text{ mm}$: Node 2 $\leftrightarrow$ Node 5 ($y = 0$) and Node 3 $\leftrightarrow$ Node 8 ($y = 1$).
 
 ### Consistent Unit System (`mm-tonne-s-mW-K`)
 
@@ -53,13 +53,13 @@ Choose clean constants so bulk and interface thermal resistances are directly co
 * **Kapitza interface conductance:** $G_K = 4.0\text{ mW/(mm}^2\cdot\text{K)}$ $\implies R_K = 1/G_K = 0.25\text{ K}\cdot\text{mm}^2/\text{mW}$
 * **Dirichlet boundary conditions (DOF 11):**
   * Left edge ($x = 0\text{ mm}$): $T_1 = T_4 = T_L = 400\text{ K}$
-  * Right edge ($x = 2\text{ mm}$): $T_3 = T_6 = T_R = 300\text{ K}$
+  * Right edge ($x = 2\text{ mm}$): $T_6 = T_7 = T_R = 300\text{ K}$
   * Top and bottom edges ($y = 0, 1\text{ mm}$): insulated (natural homogeneous Neumann BC, $q_y = 0$)
 
 This leaves **4 free unknown nodal temperatures**:
 
 $$
-\mathbf{T}_{\text{free}} = \begin{bmatrix} T_2 \\ T_5 \\ T_7 \\ T_8 \end{bmatrix}
+\mathbf{T}_{\text{free}} = \begin{bmatrix} T_2 \\ T_3 \\ T_5 \\ T_8 \end{bmatrix}
 $$
 
 ---
@@ -78,11 +78,11 @@ Because top and bottom boundaries are insulated and properties are uniform in $y
    $$q''_x = \frac{T_L - T_R}{R_{\text{tot}}} = \frac{400 - 300}{1.00} = 100.0\text{ mW/mm}^2$$
 
 3. **Exact nodal temperatures and Kapitza jump:**
-   * **Inclusion side at $x = 1^-\text{ mm}$ (Nodes 2 & 5):**
+   * **Inclusion side at $x = 1^-\text{ mm}$ (Nodes 2 & 3):**
      $$T_{\text{int},1} = T_L - q''_x R_1 = 400 - 100(0.25) = \mathbf{375.0\text{ K}}$$
    * **Kapitza temperature jump:**
      $$\Delta T_K = T_{\text{int},1} - T_{\text{int},2} = q''_x R_K = 100(0.25) = \mathbf{25.0\text{ K}}$$
-   * **Matrix side at $x = 1^+\text{ mm}$ (Nodes 7 & 8):**
+   * **Matrix side at $x = 1^+\text{ mm}$ (Nodes 5 & 8):**
      $$T_{\text{int},2} = T_{\text{int},1} - \Delta T_K = 375 - 25 = \mathbf{350.0\text{ K}}$$
    * **Right boundary check at $x = 2\text{ mm}$:** $T_R = 350 - 100(0.50) = 300.0\text{ K}$ (exact).
 
@@ -128,7 +128,7 @@ $$
 \Pi_{\text{int}} = \frac{1}{2} \int_0^1 G_K \, \big(T_{\text{inc}}(y) - T_{\text{mat}}(y)\big)^2 \, t \, dy
 $$
 
-Interpolating along the edge with linear 1D shape functions $N_1(\eta) = \frac{1-\eta}{2}$ and $N_2(\eta) = \frac{1+\eta}{2}$ on the interface DOF vector $\mathbf{T}_{\text{int}} = [T_2, T_5, T_7, T_8]^T$ gives the **consistent (surface-to-surface)** interface matrix:
+Interpolating along the edge with linear 1D shape functions $N_1(\eta) = \frac{1-\eta}{2}$ and $N_2(\eta) = \frac{1+\eta}{2}$ on the interface DOF vector $\mathbf{T}_{\text{int}} = [T_2, T_3, T_5, T_8]^T$ gives the **consistent (surface-to-surface)** interface matrix:
 
 $$
 \mathbf{K}_{\text{int}}^{\text{cons}} = \frac{G_K L_y t}{6} \begin{bmatrix} 2 & 1 & -2 & -1 \\ 1 & 2 & -1 & -2 \\ -2 & -1 & 2 & 1 \\ -1 & -2 & 1 & 2 \end{bmatrix} = \frac{2}{3} \begin{bmatrix} 2 & 1 & -2 & -1 \\ 1 & 2 & -1 & -2 \\ -2 & -1 & 2 & 1 \\ -1 & -2 & 1 & 2 \end{bmatrix}
@@ -138,9 +138,9 @@ $$
 
 ### Assemble Free-DOF System ($\mathbf{K}_{\text{free}} \mathbf{T}_{\text{free}} = \mathbf{Q}_{\text{free}}$)
 
-Assembling Element 1 (`[1, 2, 5, 4]`), Element 2 (`[7, 3, 6, 8]`), and $\mathbf{K}_{\text{int}}^{\text{cons}}$ (`[2, 5, 7, 8]`) and extracting the 4 free rows/columns $[2, 5, 7, 8]$:
+Assembling Element 1 (`[1, 2, 3, 4]`), Element 2 (`[5, 6, 7, 8]`), and $\mathbf{K}_{\text{int}}^{\text{cons}}$ (`[2, 3, 5, 8]`) and extracting the 4 free rows/columns $[2, 3, 5, 8]$:
 
-* For Nodes 2 & 5, the $(2,5)$ coupling in Element 1 ($-2/3$) cancels the $(2,5)$ coupling in $\mathbf{K}_{\text{int}}^{\text{cons}}$ ($+2/3$) cleanly to $0$:
+* For Nodes 2 & 3, the $(2,3)$ coupling in Element 1 ($-2/3$) cancels the $(2,3)$ coupling in $\mathbf{K}_{\text{int}}^{\text{cons}}$ ($+2/3$) cleanly to $0$:
 
 $$
 \mathbf{K}_{\text{free}} = \frac{1}{3} \begin{bmatrix}
@@ -151,11 +151,11 @@ $$
 \end{bmatrix}\text{ mW/K}
 $$
 
-Computing the prescribed-temperature load vector $\mathbf{Q}_{\text{free}} = -\mathbf{K}_{\text{free,pres}}\mathbf{T}_{\text{pres}}$ from $T_1 = T_4 = 400\text{ K}$ and $T_3 = T_6 = 300\text{ K}$:
+Computing the prescribed-temperature load vector $\mathbf{Q}_{\text{free}} = -\mathbf{K}_{\text{free,pres}}\mathbf{T}_{\text{pres}}$ from $T_1 = T_4 = 400\text{ K}$ and $T_6 = T_7 = 300\text{ K}$:
 
 * Row $T_2$: $-\frac{4}{6}\big((-1)(400) + (-2)(400)\big) = \frac{2}{3}(1200) = 800\text{ mW}$
-* Row $T_5$: $-\frac{4}{6}\big((-2)(400) + (-1)(400)\big) = \frac{2}{3}(1200) = 800\text{ mW}$
-* Row $T_7$: $-\frac{2}{6}\big((-1)(300) + (-2)(300)\big) = \frac{1}{3}(900) = 300\text{ mW}$
+* Row $T_3$: $-\frac{4}{6}\big((-2)(400) + (-1)(400)\big) = \frac{2}{3}(1200) = 800\text{ mW}$
+* Row $T_5$: $-\frac{2}{6}\big((-1)(300) + (-2)(300)\big) = \frac{1}{3}(900) = 300\text{ mW}$
 * Row $T_8$: $-\frac{2}{6}\big((-2)(300) + (-1)(300)\big) = \frac{1}{3}(900) = 300\text{ mW}$
 
 $$
@@ -165,17 +165,17 @@ $$
 -4 & -2 &  8 &  1 \\
 -2 & -4 &  1 &  8
 \end{bmatrix}
-\begin{bmatrix} T_2 \\ T_5 \\ T_7 \\ T_8 \end{bmatrix}
+\begin{bmatrix} T_2 \\ T_3 \\ T_5 \\ T_8 \end{bmatrix}
 =
 \begin{bmatrix} 800 \\ 800 \\ 300 \\ 300 \end{bmatrix}
 $$
 
-By symmetry ($T_2 = T_5 = T_{\text{int},1}$ and $T_7 = T_8 = T_{\text{int},2}$):
+By symmetry ($T_2 = T_3 = T_{\text{int},1}$ and $T_5 = T_8 = T_{\text{int},2}$):
 1. Rows 1 & 2: $\frac{1}{3}(12 T_{\text{int},1} - 6 T_{\text{int},2}) = 800 \implies 2 T_{\text{int},1} - T_{\text{int},2} = 400$
 2. Rows 3 & 4: $\frac{1}{3}(-6 T_{\text{int},1} + 9 T_{\text{int},2}) = 300 \implies -2 T_{\text{int},1} + 3 T_{\text{int},2} = 300$
 
 Adding (1) and (2):
-$$2 T_{\text{int},2} = 700 \implies \mathbf{T_7 = T_8 = 350.0\text{ K}}, \qquad \mathbf{T_2 = T_5 = 375.0\text{ K}}$$
+$$2 T_{\text{int},2} = 700 \implies \mathbf{T_5 = T_8 = 350.0\text{ K}}, \qquad \mathbf{T_2 = T_3 = 375.0\text{ K}}$$
 
 ---
 
@@ -191,8 +191,8 @@ Using Fourier's law $\mathbf{q}^{(e)} = -k^{(e)} \mathbf{B}_T \mathbf{T}^{(e)}$ 
 ### Nodal Reaction Heat Fluxes (`RFL11`)
 Evaluating $\mathbf{Q}_{\text{glob}} = \mathbf{K}_{\text{glob}}\mathbf{T}$ across all 8 nodes gives the external nodal heat supply required to maintain the prescribed temperatures:
 * **Left boundary ($x = 0$):** $\text{RFL11}_1 = \text{RFL11}_4 = \mathbf{+50.0\text{ mW}}$ *(total $+100.0\text{ mW}$ entering the domain)*
-* **Right boundary ($x = 2$):** $\text{RFL11}_3 = \text{RFL11}_6 = \mathbf{-50.0\text{ mW}}$ *(total $-100.0\text{ mW}$ leaving the domain)*
-* **Interface nodes ($x = 1$):** $\text{RFL11}_2 = \text{RFL11}_5 = \text{RFL11}_7 = \text{RFL11}_8 = \mathbf{0.0\text{ mW}}$
+* **Right boundary ($x = 2$):** $\text{RFL11}_6 = \text{RFL11}_7 = \mathbf{-50.0\text{ mW}}$ *(total $-100.0\text{ mW}$ leaving the domain)*
+* **Interface nodes ($x = 1$):** $\text{RFL11}_2 = \text{RFL11}_3 = \text{RFL11}_5 = \text{RFL11}_8 = \mathbf{0.0\text{ mW}}$
 
 ### Thermal $\text{FE}^2$ Homogenization Note
 In thermal $\text{FE}^2$ upscaling with interfacial temperature jumps $[\![T]\!] = T_{\text{inc}} - T_{\text{mat}}$, the macroscopic heat flux is volume-averaged:
@@ -277,12 +277,12 @@ Once the job finishes (`Kapitza-2Elem.dat` and `Kapitza-2Elem.msg`), compare the
 
 | Quantity | Abaqus Variable | Location | Hand Calculation | Expected Abaqus Value |
 | :--- | :--- | :--- | :--- | :--- |
-| Inclusion interface temp ($x=1^-$) | `NT11` (Nodes 2, 5) | `.dat` (`*NODE PRINT`) / `.odb` | $375.00\text{ K}$ | `375.00` |
-| Matrix interface temp ($x=1^+$) | `NT11` (Nodes 7, 8) | `.dat` (`*NODE PRINT`) / `.odb` | $350.00\text{ K}$ | `350.00` |
+| Inclusion interface temp ($x=1^-$) | `NT11` (Nodes 2, 3) | `.dat` (`*NODE PRINT`) / `.odb` | $375.00\text{ K}$ | `375.00` |
+| Matrix interface temp ($x=1^+$) | `NT11` (Nodes 5, 8) | `.dat` (`*NODE PRINT`) / `.odb` | $350.00\text{ K}$ | `350.00` |
 | Kapitza temperature jump | `TEMP(1) - TEMP(2)` | `.dat` (`KAPITZA GAPCON:`) | $25.00\text{ K}$ | `25.000` |
 | Element 1 & 2 heat flux | `HFL1`, `HFL2` | `.dat` (`*EL PRINT`) / `.odb` | $(+100.00, 0.00)\text{ mW/mm}^2$ | `100.00, 0.0000` |
 | Left boundary reaction flux | `RFL11` (Nodes 1, 4) | `.dat` (`*NODE PRINT`) | $+50.00\text{ mW}$ each ($+100\text{ mW}$ total) | `50.000` |
-| Right boundary reaction flux | `RFL11` (Nodes 3, 6) | `.dat` (`*NODE PRINT`) | $-50.00\text{ mW}$ each ($-100\text{ mW}$ total) | `-50.000` |
+| Right boundary reaction flux | `RFL11` (Nodes 6, 7) | `.dat` (`*NODE PRINT`) | $-50.00\text{ mW}$ each ($-100\text{ mW}$ total) | `-50.000` |
 | Homogenized conductivity | $k_{\text{eff}}$ | Post-processed | $2.000\text{ mW/(mm}\cdot\text{K)}$ | `2.0000` |
 
 ### Automated Python Check

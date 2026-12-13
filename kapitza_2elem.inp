@@ -5,16 +5,16 @@
 *Node
  1, 0.0, 0.0
  2, 1.0, 0.0
- 3, 2.0, 0.0
+ 3, 1.0, 1.0
  4, 0.0, 1.0
- 5, 1.0, 1.0
- 6, 2.0, 1.0
- 7, 1.0, 0.0
+ 5, 1.0, 0.0
+ 6, 2.0, 0.0
+ 7, 2.0, 1.0
  8, 1.0, 1.0
 **
 *Element, type=DC2D4
- 1, 1, 2, 5, 4
- 2, 7, 3, 6, 8
+ 1, 1, 2, 3, 4
+ 2, 5, 6, 7, 8
 **
 *Elset, elset=EL_INC
  1,
@@ -25,11 +25,11 @@
 *Nset, nset=LEFT_EDGE
  1, 4
 *Nset, nset=RIGHT_EDGE
- 3, 6
+ 6, 7
 *Nset, nset=INT_INC
- 2, 5
+ 2, 3
 *Nset, nset=INT_MAT
- 7, 8
+ 5, 8
 *Nset, nset=ALL_NODES, generate
  1, 8, 1
 **
