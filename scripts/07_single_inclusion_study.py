@@ -17,14 +17,12 @@ import mesh, math, os
 R_NM      = 25.0        # inclusion radius [nm]
 F_VOL     = 0.05        # inclusion volume fraction
 MESH_DIVS = [10, 16, 24, 32]  # mesh convergence divisions (Lc / div)
-REF_DIV   = 20          # reference mesh division for physics comparison
+REF_DIV   = 10          # reference mesh division for physics comparison # changed it to 10 for quicker simulations 9/12
 
 NCPU      = 1
 LANCER    = False       # True: submit all jobs sequentially
 WRITE_INP = True        # True: write .inp files into results/
-FORTRAN   = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), 'umatht_ttm_ediff.for')
-) if '__file__' in globals() else r'umatht_ttm_ediff.for'
+FORTRAN   = 'H:\PRI\multimodel-abaqus-simulation\scripts\umatht_ttm_ediff.for'
 
 T_INI     = 310.0       # initial temperature [K]
 F_LAS     = 10.0        # local fluence [J/m2]
@@ -191,13 +189,13 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
 
         cp = m.ContactProperty('Kapitza_Prop')
         cp.ThermalConductance(
-            definition=TABULAR, clearanceDependence=ON,
-            pressureDependence=OFF, temperatureDependence=OFF,
-            table=((gk_(G_KAPITZA), 0.0), (0.0, 1.0)))
+            definition=TABULAR,
+            clearanceDependency=ON,
+            clearanceDepTable=((gk_(G_KAPITZA), 0.0), (gk_(G_KAPITZA), 0.5), (0.0, 1.0)))
         m.SurfaceToSurfaceContactStd(
             name='Kapitza_Int', createStepName='Initial',
-            main=a.surfaces['Surf_Mat_Int'],
-            secondary=a.surfaces['Surf_Inc_Int'],
+            master=a.surfaces['Surf_Mat_Int'],
+            slave=a.surfaces['Surf_Inc_Int'],
             sliding=SMALL, interactionProperty='Kapitza_Prop',
             adjustMethod=NONE, enforcement=SURFACE_TO_SURFACE,
             thickness=OFF)
@@ -224,8 +222,9 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
                        initialInc=t_(1e-12), minInc=t_(1e-18),
                        maxInc=t_(t_diff / 50.0), deltmx=2.0)
     m.HeatTransferStep(name='HOMOG_X', previous='DIFFUSION',
-                       response=STEADY_STATE, maxNumInc=100,
-                       initialInc=1.0, minInc=1e-5, maxInc=1.0)
+                       response=STEADY_STATE, timePeriod=1.0, 
+                       maxNumInc=10, initialInc=1.0, 
+                       minInc=1e-5, maxInc=1.0)
 
     # --- Gaussian BodyHeatFlux for non-TTM (Fourier) cases
     if not use_ttm:
@@ -263,6 +262,9 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
     else:
         m.FieldOutputRequest(name='F-Output-1', createStepName='TTM',
                              variables=vars_, numIntervals=25)
+    m.fieldOutputRequests['F-Output-1'].setValuesInStep(
+        stepName='HOMOG_X', numIntervals=1
+    )
 
     # --- Job
     if nom in mdb.jobs.keys():
