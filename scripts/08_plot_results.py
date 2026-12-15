@@ -50,22 +50,36 @@ DEFAULT_PARAMS = {
 #  LOG FILE PARSERS (.sta, .msg, .dat, study_summary.csv)
 # =====================================================================
 def parse_sta(sta_path):
-    """Return increment count and completion status from .sta."""
-    info = {'completed': False, 'increments': 0}
+    """Return increment counts (total & per-step), cutbacks, and completion status from .sta."""
+    info = {
+        'completed': False,
+        'increments': 0,
+        'cutbacks': 0,
+        'inc_by_step': {},
+    }
     if not os.path.exists(sta_path):
         return info
     with open(sta_path, 'r') as f:
         for line in f:
             if 'COMPLETED SUCCESSFULLY' in line:
                 info['completed'] = True
-            if re.match(r'^\s*\d+\s+\d+\s+', line):
-                info['increments'] += 1
+            # Format: STEP  INC  ATT  SEVERE_DISCON  EQUIL  TOTAL_ITERS ...
+            m = re.match(r'^\s*(\d+)\s+(\d+)\s+(\d+)(U?)\s+', line)
+            if m:
+                step_num = int(m.group(1))
+                is_cutback = (m.group(4) == 'U')
+                if is_cutback:
+                    info['cutbacks'] += 1
+                else:
+                    info['increments'] += 1
+                    key = str(step_num)
+                    info['inc_by_step'][key] = info['inc_by_step'].get(key, 0) + 1
     return info
 
 
 def parse_msg(msg_path):
-    """Return total CPU time [s] and warning count from .msg."""
-    info = {'cpu_s': None, 'warnings': 0}
+    """Return total CPU time [s], wallclock time [s], and warning count from .msg."""
+    info = {'cpu_s': None, 'wall_s': None, 'warnings': 0}
     if not os.path.exists(msg_path):
         return info
     with open(msg_path, 'r') as f:
@@ -75,22 +89,41 @@ def parse_msg(msg_path):
             m = re.search(r'TOTAL CPU TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
             if m:
                 info['cpu_s'] = float(m.group(1))
+            mw = re.search(r'WALLCLOCK TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
+            if mw:
+                info['wall_s'] = float(mw.group(1))
     return info
 
 
 def parse_dat(dat_path):
-    """Return node and element counts from .dat."""
-    info = {'nodes': None, 'elements': None}
+    """Return node count, element count, NDOF (variables), and timing from .dat."""
+    info = {
+        'nodes': None,
+        'elements': None,
+        'ndof': None,
+        'cpu_s': None,
+        'wall_s': None,
+    }
     if not os.path.exists(dat_path):
         return info
     with open(dat_path, 'r') as f:
         for line in f:
-            m_n = re.search(r'NUMBER OF NODES\s+(\d+)', line)
+            m_n = re.search(r'NUMBER OF NODES(?:\s+IS)?\s+(\d+)', line)
             if m_n:
                 info['nodes'] = int(m_n.group(1))
-            m_e = re.search(r'NUMBER OF ELEMENTS\s+(\d+)', line)
+            m_e = re.search(r'NUMBER OF ELEMENTS(?:\s+IS)?\s+(\d+)', line)
             if m_e:
                 info['elements'] = int(m_e.group(1))
+            m_v = re.search(
+                r'TOTAL NUMBER OF VARIABLES IN THE MODEL(?:\s+IS)?\s+(\d+)', line)
+            if m_v:
+                info['ndof'] = int(m_v.group(1))
+            m_c = re.search(r'TOTAL CPU TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
+            if m_c:
+                info['cpu_s'] = float(m_c.group(1))
+            m_w = re.search(r'WALLCLOCK TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
+            if m_w:
+                info['wall_s'] = float(m_w.group(1))
     return info
 
 
@@ -338,10 +371,27 @@ def extract_odb_data(results_dir=RESULTS_DIR):
         r_nm = meta.get('R_nm', DEFAULT_PARAMS['R_nm'])
         lc, mid, geom = _index_odb_geometry(odb, r_nm)
 
+        # Direct ODB mesh counts (reliable fallback even if .dat format varies)
+        odb_nodes = sum(len(inst.nodes) for inst in odb.rootAssembly.instances.values())
+        odb_elems = sum(len(inst.elements) for inst in odb.rootAssembly.instances.values())
+        odb_elems_inc = 0
+        odb_elems_mat = 0
+        for inst in odb.rootAssembly.instances.values():
+            if 'OR' in inst.elementSets.keys():
+                odb_elems_inc += len(inst.elementSets['OR'].elements)
+            if 'MATRICE' in inst.elementSets.keys():
+                odb_elems_mat += len(inst.elementSets['MATRICE'].elements)
+
         job_data = {
             'lc': lc,
             'r_nm': r_nm,
             'meta': meta,
+            'odb_mesh': {
+                'nodes': odb_nodes,
+                'elements': odb_elems,
+                'elements_inc': odb_elems_inc,
+                'elements_mat': odb_elems_mat,
+            },
             'sta': parse_sta(os.path.join(results_dir, job + '.sta')),
             'msg': parse_msg(os.path.join(results_dir, job + '.msg')),
             'dat': parse_dat(os.path.join(results_dir, job + '.dat')),
@@ -547,18 +597,50 @@ def compute_job_metrics(job, jdata, bench, t_ini=310.0):
     if dtk_pts:
         t_dt_kap_max, dt_kap_max = max(dtk_pts, key=lambda p: abs(p[1]))
 
-    nel = jdata['dat'].get('elements') or meta.get('n_elements')
-    nnod = jdata['dat'].get('nodes')
+    odb_mesh = jdata.get('odb_mesh', {})
+    nel = (jdata['dat'].get('elements')
+           or odb_mesh.get('elements')
+           or meta.get('n_elements'))
+    nel_inc = odb_mesh.get('elements_inc') or None
+    nel_mat = odb_mesh.get('elements_mat') or None
+    nnod = jdata['dat'].get('nodes') or odb_mesh.get('nodes')
+    # For DC3D10 heat transfer (1 DOF/node = NT11), fallback to nnod if .dat ndof absent
+    ndof = jdata['dat'].get('ndof') or nnod
+
+    cpu_s = jdata['msg'].get('cpu_s') or jdata['dat'].get('cpu_s')
+    wall_s = jdata['msg'].get('wall_s') or jdata['dat'].get('wall_s')
+    incs = jdata['sta'].get('increments') or 0
+    cutbacks = jdata['sta'].get('cutbacks') or 0
+    inc_by_step = jdata['sta'].get('inc_by_step', {})
+    inc_ttm = inc_by_step.get('1')
+    inc_diff = inc_by_step.get('2')
+    inc_homog = inc_by_step.get('3')
+
+    cpu_ms_per_inc = (1000.0 * cpu_s / float(incs)) if (cpu_s and incs > 0) else None
+    cpu_us_per_dof_inc = (
+        1e6 * cpu_s / float(ndof * incs)
+        if (cpu_s and ndof and incs > 0) else None
+    )
 
     return {
         'job': job,
         'use_ttm': use_ttm,
         'use_kapitza': use_kap,
         'elements': nel,
+        'elements_inc': nel_inc,
+        'elements_mat': nel_mat,
         'nodes': nnod,
-        'increments': jdata['sta'].get('increments'),
+        'ndof': ndof,
+        'increments': incs,
+        'inc_ttm': inc_ttm,
+        'inc_diff': inc_diff,
+        'inc_homog': inc_homog,
+        'cutbacks': cutbacks,
         'completed': jdata['sta'].get('completed'),
-        'cpu_s': jdata['msg'].get('cpu_s'),
+        'cpu_s': cpu_s,
+        'wall_s': wall_s,
+        'cpu_ms_per_inc': cpu_ms_per_inc,
+        'cpu_us_per_dof_inc': cpu_us_per_dof_inc,
         'warnings': jdata['msg'].get('warnings'),
         'k_eff': k_eff,
         'k_ref': k_ref,
@@ -631,9 +713,36 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
                 'YES' if m['completed'] else 'NO',
             ))
 
+    # Computational cost & mesh summary table
+    lines.append('-' * 108)
+    lines.append('COMPUTATIONAL COST & MESH SUMMARY:')
+    hdr_c = (
+        '%-15s %8s %8s %8s %8s %7s %8s %8s %8s %9s %9s'
+        % ('Job', 'Elems', 'IncEl', 'Nodes', 'NDOF',
+           'Incs', 'Cutbks', 'CPU[s]', 'Wall[s]', 'ms/Inc', 'us/DOF*I'))
+    lines.append(hdr_c)
+    lines.append('-' * 108)
+    for job in ordered:
+        m = metrics_map[job]
+        lines.append(
+            '%-15s %8s %8s %8s %8s %7s %8s %8s %8s %9s %9s'
+            % (
+                job,
+                _fmt(m['elements'], '%d'),
+                _fmt(m['elements_inc'], '%d'),
+                _fmt(m['nodes'], '%d'),
+                _fmt(m['ndof'], '%d'),
+                _fmt(m['increments'], '%d'),
+                _fmt(m['cutbacks'], '%d'),
+                _fmt(m['cpu_s'], '%.1f'),
+                _fmt(m['wall_s'], '%.1f'),
+                _fmt(m['cpu_ms_per_inc'], '%.1f'),
+                _fmt(m['cpu_us_per_dof_inc'], '%.2f'),
+            ))
+
     # Pairwise phenomenon comparisons
     lines.append('-' * 108)
-    lines.append('KEY PHENOMENON COMPARISONS:')
+    lines.append('KEY PHENOMENON & COMPUTATIONAL COMPARISONS:')
 
     def _pair(name, k1, k2):
         if k1 not in metrics_map or k2 not in metrics_map:
@@ -655,6 +764,30 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
         if m2['dt_kap_max'] is not None:
             lines.append('    Peak Kapitza jump dT_K: %.2f K (vs %.2f K)'
                          % (m2['dt_kap_max'], m1['dt_kap_max'] or 0.0))
+        if m1['elements'] and m2['elements']:
+            de = 100.0 * (m2['elements'] - m1['elements']) / float(m1['elements'])
+            lines.append('    Elements: %d -> %d (%+d, %+.2f%%)'
+                         % (m1['elements'], m2['elements'],
+                            m2['elements'] - m1['elements'], de))
+        if m1['ndof'] and m2['ndof']:
+            dd = 100.0 * (m2['ndof'] - m1['ndof']) / float(m1['ndof'])
+            lines.append('    NDOF: %d -> %d (%+d, %+.2f%%)'
+                         % (m1['ndof'], m2['ndof'],
+                            m2['ndof'] - m1['ndof'], dd))
+        if m1['increments'] and m2['increments']:
+            di = 100.0 * (m2['increments'] - m1['increments']) / float(m1['increments'])
+            lines.append('    Increments: %d -> %d (%+d, %+.2f%%)'
+                         % (m1['increments'], m2['increments'],
+                            m2['increments'] - m1['increments'], di))
+        if m1['cpu_s'] and m2['cpu_s']:
+            dc = 100.0 * (m2['cpu_s'] - m1['cpu_s']) / m1['cpu_s']
+            lines.append('    CPU time: %.1f s -> %.1f s (%+.1f s, %+.2f%%, %.2fx)'
+                         % (m1['cpu_s'], m2['cpu_s'],
+                            m2['cpu_s'] - m1['cpu_s'], dc, m2['cpu_s'] / m1['cpu_s']))
+        if m1['cpu_ms_per_inc'] and m2['cpu_ms_per_inc']:
+            dm = 100.0 * (m2['cpu_ms_per_inc'] - m1['cpu_ms_per_inc']) / m1['cpu_ms_per_inc']
+            lines.append('    CPU per increment: %.1f -> %.1f ms/inc (%+.2f%%)'
+                         % (m1['cpu_ms_per_inc'], m2['cpu_ms_per_inc'], dm))
 
     _pair('TTM vs Fourier (Perfect)', 'PHYS_FOUR_PERF', 'PHYS_TTM_PERF')
     _pair('TTM vs Fourier (Kapitza)', 'PHYS_FOUR_KAP', 'PHYS_TTM_KAP')
@@ -669,11 +802,13 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
 
     # Also write machine-readable CSV
     fields = [
-        'job', 'use_ttm', 'use_kapitza', 'elements', 'nodes', 'increments',
-        'completed', 'cpu_s', 'warnings', 'k_eff', 'k_ref', 'k_err_pct',
-        'flux_bal_pct', 'te_max', 't_te_max_ps', 'ke_max', 'tl_inc_max',
-        't_tl_max_ps', 't_int_mat_max', 'dt_kap_max', 't_dt_kap_max_ps',
-        'tau_half_ps', 't_end_inc',
+        'job', 'use_ttm', 'use_kapitza', 'elements', 'elements_inc',
+        'elements_mat', 'nodes', 'ndof', 'increments', 'inc_ttm',
+        'inc_diff', 'inc_homog', 'cutbacks', 'completed', 'cpu_s', 'wall_s',
+        'cpu_ms_per_inc', 'cpu_us_per_dof_inc', 'warnings', 'k_eff', 'k_ref',
+        'k_err_pct', 'flux_bal_pct', 'te_max', 't_te_max_ps', 'ke_max',
+        'tl_inc_max', 't_tl_max_ps', 't_int_mat_max', 'dt_kap_max',
+        't_dt_kap_max_ps', 'tau_half_ps', 't_end_inc',
     ]
     with open(p['csv'], 'w') as f:
         writer = csv.DictWriter(f, fieldnames=fields, delimiter=';')
@@ -988,6 +1123,75 @@ def plot_all(results_dir=RESULTS_DIR, show=True):
         ax.legend(loc='best', fontsize=8.5)
         fig.tight_layout()
         plt.savefig(os.path.join(results_dir, 'fig6_homog_x_profile.png'), dpi=200)
+
+    # -----------------------------------------------------------------
+    # FIG 7: Computational Cost Comparison (Elements, NDOF, CPU, Incs)
+    # -----------------------------------------------------------------
+    if phys_present:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4.5))
+        labels = [styles[k]['label'] for k in phys_present]
+        colors = [styles[k]['color'] for k in phys_present]
+        xs = list(range(len(phys_present)))
+
+        # (a) Elements & NDOF
+        ax = axes[0]
+        nels = [metrics_map[k]['elements'] or 0 for k in phys_present]
+        ndofs = [metrics_map[k]['ndof'] or 0 for k in phys_present]
+        w = 0.36
+        b1 = ax.bar([i - w / 2.0 for i in xs], nels, width=w,
+                    color=colors, alpha=0.85, edgecolor='black', label='Elements')
+        b2 = ax.bar([i + w / 2.0 for i in xs], ndofs, width=w,
+                    color=colors, alpha=0.40, edgecolor='black', hatch='//',
+                    label='NDOF')
+        for bar in list(b1) + list(b2):
+            v = bar.get_height()
+            if v > 0:
+                ax.text(bar.get_x() + bar.get_width() / 2.0, v, '%d' % v,
+                        ha='center', va='bottom', fontsize=7.5, rotation=20)
+        ax.set_xticks(xs)
+        ax.set_xticklabels(labels, rotation=18, ha='right', fontsize=8.5)
+        ax.set_ylabel('Count')
+        ax.set_title('Model Size: Elements & NDOF')
+        ax.set_ylim(0, max(nels + ndofs + [1]) * 1.22)
+        ax.grid(True, axis='y', alpha=0.3)
+        ax.legend(fontsize=8)
+
+        # (b) CPU & Wallclock Time
+        ax = axes[1]
+        cpus = [metrics_map[k]['cpu_s'] or 0.0 for k in phys_present]
+        bars = ax.bar(xs, cpus, color=colors, alpha=0.85, edgecolor='black')
+        for bar, k in zip(bars, phys_present):
+            v = bar.get_height()
+            ms_i = metrics_map[k]['cpu_ms_per_inc']
+            lbl = '%.0f s\n(%.0f ms/inc)' % (v, ms_i) if ms_i else '%.0f s' % v
+            ax.text(bar.get_x() + bar.get_width() / 2.0, v, lbl,
+                    ha='center', va='bottom', fontsize=8)
+        ax.set_xticks(xs)
+        ax.set_xticklabels(labels, rotation=18, ha='right', fontsize=8.5)
+        ax.set_ylabel('Total CPU Time [s]')
+        ax.set_title('Calculation Time (CPU)')
+        ax.set_ylim(0, max(cpus + [1.0]) * 1.22)
+        ax.grid(True, axis='y', alpha=0.3)
+
+        # (c) Solver Increments
+        ax = axes[2]
+        incs = [metrics_map[k]['increments'] or 0 for k in phys_present]
+        bars = ax.bar(xs, incs, color=colors, alpha=0.85, edgecolor='black')
+        for bar, k in zip(bars, phys_present):
+            v = bar.get_height()
+            cb = metrics_map[k]['cutbacks'] or 0
+            lbl = '%d\n(%d cutbks)' % (v, cb) if cb else '%d' % v
+            ax.text(bar.get_x() + bar.get_width() / 2.0, v, lbl,
+                    ha='center', va='bottom', fontsize=8)
+        ax.set_xticks(xs)
+        ax.set_xticklabels(labels, rotation=18, ha='right', fontsize=8.5)
+        ax.set_ylabel('Completed Increments')
+        ax.set_title('Solver Effort (Increments)')
+        ax.set_ylim(0, max(incs + [1]) * 1.22)
+        ax.grid(True, axis='y', alpha=0.3)
+
+        fig.tight_layout()
+        plt.savefig(os.path.join(results_dir, 'fig7_computational_cost.png'), dpi=200)
 
     print('All figures saved to %s/' % results_dir)
     if show:

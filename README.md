@@ -13,3 +13,5 @@ on reste avec l'os? Si oui faut expliquer pourquoi
 explique en detail le ttm comment il fonctionne ( avec le code)
 
 voir les particules sans le cube et voir l'influemce du ttm
+
+NDOF des simulations.

@@ -50,6 +50,7 @@ def gk_(v):  return v * T_U * L_U**2 / E_U  # W/m2/K -> internal
 alpha_os = OS['k'] / (OS['rho'] * OS['c'])
 Vp = 4.0 / 3.0 * math.pi * R_NM**3
 Lc = (Vp / F_VOL)**(1.0 / 3.0)
+print(Lc)
 
 RESULTS_DIR = 'results'
 if not os.path.exists(RESULTS_DIR):
