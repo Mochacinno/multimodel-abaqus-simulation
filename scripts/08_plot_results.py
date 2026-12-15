@@ -333,22 +333,35 @@ def _extract_frame_nt(frame, geom):
     def _mean(arr):
         return (sum(arr) / float(len(arr))) if arr else None
 
+    def _min(arr):
+        return min(arr) if arr else None
+
     def _max(arr):
         return max(arr) if arr else None
 
+    t_inc_min = _min(t_inc_vals)
+    t_inc_max = _max(t_inc_vals)
+    t_mat_min = _min(t_mat_vals)
     t_ii = _mean(t_int_inc_vals)
     t_im = _mean(t_int_mat_vals)
+    t_far = _mean(t_far_vals)
     dt_kap = (t_ii - t_im) if (t_ii is not None and t_im is not None) else None
+    dt_inc_spread = (t_inc_max - t_inc_min) if (t_inc_max is not None and t_inc_min is not None) else None
+    t_mat_bl_drop = (t_im - t_far) if (t_im is not None and t_far is not None) else None
 
     return {
         't_inc_mean': _mean(t_inc_vals),
-        't_inc_max': _max(t_inc_vals),
+        't_inc_min': t_inc_min,
+        't_inc_max': t_inc_max,
+        'dt_inc_spread': dt_inc_spread,
         't_inc_center': t_center,
         't_mat_mean': _mean(t_mat_vals),
+        't_mat_min': t_mat_min,
         't_mat_max': _max(t_mat_vals),
-        't_mat_far': _mean(t_far_vals),
+        't_mat_far': t_far,
         't_int_inc': t_ii,
         't_int_mat': t_im,
+        't_mat_bl_drop': t_mat_bl_drop,
         'dt_kapitza': dt_kap,
         'profile_inc': prof_inc,
         'profile_mat': prof_mat,
@@ -608,6 +621,16 @@ def compute_job_metrics(job, jdata, bench, t_ini=310.0):
     if dtk_pts:
         t_dt_kap_max, dt_kap_max = max(dtk_pts, key=lambda p: abs(p[1]))
 
+    undershoot_pts = [max(0.0, t_ini - fr['t_mat_min'])
+                      for fr in frames if fr.get('t_mat_min') is not None]
+    undershoot_max = max(undershoot_pts) if undershoot_pts else None
+
+    spread_pts = [fr['dt_inc_spread'] for fr in frames if fr.get('dt_inc_spread') is not None]
+    dt_au_spread_max = max(spread_pts) if spread_pts else None
+
+    bl_pts = [fr['t_mat_bl_drop'] for fr in frames if fr.get('t_mat_bl_drop') is not None]
+    bl_drop_max = max(bl_pts) if bl_pts else None
+
     odb_mesh = jdata.get('odb_mesh', {})
     nel = (jdata['dat'].get('elements')
            or odb_mesh.get('elements')
@@ -667,6 +690,9 @@ def compute_job_metrics(job, jdata, bench, t_ini=310.0):
         't_int_mat_max': t_int_mat_max,
         'dt_kap_max': dt_kap_max,
         't_dt_kap_max_ps': t_dt_kap_max,
+        'undershoot_max': undershoot_max,
+        'dt_au_spread_max': dt_au_spread_max,
+        'bl_drop_max': bl_drop_max,
         'tau_half_ps': tau_half,
         't_end_inc': t_end_inc,
     }
@@ -700,18 +726,18 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
         'Energy scales: adiabatic Au dT = %.1f K | '
         'equilibrated RVE dT = %.2f K'
         % (bench['dt_ad_au'], bench['dt_eq_rve']))
-    lines.append('-' * 108)
+    lines.append('-' * 124)
     hdr = (
-        '%-15s %7s %7s %8s %7s %8s %8s %8s %8s %8s %8s'
+        '%-15s %7s %7s %8s %7s %8s %8s %8s %8s %8s %8s %8s %8s'
         % ('Job', 'Elems', 'CPU[s]', 'k_eff', 'Err[%]',
-           'Te_max', 'Tl_max', 't_Tl[ps]', 'dTK_max', 'tau1/2', 'Done'))
+           'Te_max', 'Tl_max', 't_Tl[ps]', 'dTK_max', 'UndSh[K]', 'dTAu[K]', 'tau1/2', 'Done'))
     lines.append(hdr)
-    lines.append('-' * 108)
+    lines.append('-' * 124)
 
     for job in ordered:
         m = metrics_map[job]
         lines.append(
-            '%-15s %7s %7s %8s %7s %8s %8s %8s %8s %8s %8s'
+            '%-15s %7s %7s %8s %7s %8s %8s %8s %8s %8s %8s %8s %8s'
             % (
                 job,
                 _fmt(m['elements'], '%d'),
@@ -722,6 +748,8 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
                 _fmt(m['tl_inc_max'], '%.1f'),
                 _fmt(m['t_tl_max_ps'], '%.2f'),
                 _fmt(m['dt_kap_max'], '%.2f'),
+                _fmt(m['undershoot_max'], '%.2f'),
+                _fmt(m['dt_au_spread_max'], '%.2f'),
                 _fmt(m['tau_half_ps'], '%.1f'),
                 'YES' if m['completed'] else 'NO',
             ))
@@ -821,7 +849,8 @@ def write_comparison_report(metrics_map, bench, results_dir=RESULTS_DIR):
         'cpu_ms_per_inc', 'cpu_us_per_dof_inc', 'warnings', 'k_eff', 'k_ref',
         'k_err_pct', 'flux_bal_pct', 'te_max', 't_te_max_ps', 'ke_max',
         'tl_inc_max', 't_tl_max_ps', 't_int_mat_max', 'dt_kap_max',
-        't_dt_kap_max_ps', 'tau_half_ps', 't_end_inc',
+        't_dt_kap_max_ps', 'undershoot_max', 'dt_au_spread_max', 'bl_drop_max',
+        'tau_half_ps', 't_end_inc',
     ]
     with open(p['csv'], 'w') as f:
         writer = csv.DictWriter(f, fieldnames=fields, delimiter=';')
@@ -1059,14 +1088,16 @@ def plot_all(results_dir=RESULTS_DIR, show=True):
             ax2.semilogx(ts, dt_k, color=st['color'], ls=st['ls'], lw=2.0,
                          label=st['label'])
 
-        ax1.axvline(50.0, color='gray', ls='-.', lw=1.0, alpha=0.7)
+        ax1.axvline(50.0, color='gray', ls='-.', lw=1.0, alpha=0.7,
+                    label='TTM -> DIFFUSION (50 ps)')
         ax1.set_xlabel('Total Time $t$ [ps] (log scale)')
         ax1.set_ylabel('Temperature $T_l$ [K]')
         ax1.set_title('Thermal Confinement: Inclusion (solid/dash) vs. Matrix Int. (dotted)')
         ax1.grid(True, which='both', alpha=0.3)
         ax1.legend(loc='best', fontsize=8)
 
-        ax2.axvline(50.0, color='gray', ls='-.', lw=1.0, alpha=0.7)
+        ax2.axvline(50.0, color='gray', ls='-.', lw=1.0, alpha=0.7,
+                    label='TTM -> DIFFUSION (50 ps)')
         ax2.set_xlabel('Total Time $t$ [ps] (log scale)')
         ax2.set_ylabel(r'Interfacial Jump $\Delta T_K = T_{\mathrm{inc}}(R^-) - T_{\mathrm{mat}}(R^+)$ [K]')
         ax2.set_title('Kapitza Temperature Jump Evolution')
@@ -1095,6 +1126,7 @@ def plot_all(results_dir=RESULTS_DIR, show=True):
             idxs = sorted(set([0, len(frames) // 4, len(frames) // 2,
                                3 * len(frames) // 4, len(frames) - 1]))
             ax.axvspan(x_lo, x_hi, color='gold', alpha=0.15, label='Au Inclusion')
+            ax.axhline(params['T_ini'], color='black', ls=':', lw=1.0, alpha=0.7)
             for j, idx in enumerate(idxs):
                 fr = frames[idx]
                 col = cmap(float(j) / max(len(idxs) - 1, 1))

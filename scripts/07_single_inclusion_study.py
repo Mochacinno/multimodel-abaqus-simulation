@@ -22,7 +22,7 @@ REF_DIV   = 10          # reference mesh division for physics comparison # chang
 NCPU      = 1
 LANCER    = False       # True: submit all jobs sequentially
 WRITE_INP = True        # True: write .inp files into results/
-FORTRAN   = 'H:\PRI\multimodel-abaqus-simulation\scripts\umatht_ttm_ediff.for'
+FORTRAN   = r'H:\PRI\multimodel-abaqus-simulation\scripts\umatht_ttm_ediff.for'
 
 T_INI     = 310.0       # initial temperature [K]
 F_LAS     = 10.0        # local fluence [J/m2]
@@ -212,8 +212,9 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
                   crossSectionDistribution=CONSTANT_THROUGH_THICKNESS,
                   magnitudes=(T_INI,))
 
-    # --- Steps: TTM (50 ps), DIFFUSION, and steady-state HOMOG_X
-    t_diff = 3.0 * (Lc * L_U)**2 / alpha_os
+    # --- Steps: TTM (50 ps), DIFFUSION (resolved over R -> Lc/2), and steady-state HOMOG_X
+    d_diff = max(Lc / 2.0 - R_NM, 0.25 * Lc)
+    t_diff = 3.0 * (d_diff * L_U)**2 / alpha_os
     m.HeatTransferStep(name='TTM', previous='Initial', response=TRANSIENT,
                        timePeriod=t_(50e-12), maxNumInc=1000000,
                        initialInc=t_(1e-15), minInc=t_(1e-19),
@@ -221,16 +222,17 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
     m.HeatTransferStep(name='DIFFUSION', previous='TTM', response=TRANSIENT,
                        timePeriod=t_(t_diff), maxNumInc=1000000,
                        initialInc=t_(1e-12), minInc=t_(1e-18),
-                       maxInc=t_(t_diff / 50.0), deltmx=2.0)
+                       maxInc=t_(t_diff / 40.0), deltmx=2.0)
     m.HeatTransferStep(name='HOMOG_X', previous='DIFFUSION',
                        response=STEADY_STATE, timePeriod=1.0, 
                        maxNumInc=10, initialInc=1.0, 
                        minInc=1e-5, maxInc=1.0)
 
     # --- Gaussian BodyHeatFlux for non-TTM (Fourier) cases
+    # n_pts = 61 over 1.5 ps -> 25 fs spacing; index 20 hits t0 = 500 fs exactly
     if not use_ttm:
         amp_data = []
-        n_pts = 41
+        n_pts = 61
         t_max_pulse = 1.5e-12
         for i in range(n_pts):
             t_s = i * t_max_pulse / (n_pts - 1)
@@ -255,16 +257,18 @@ def build_single_inclusion_model(nom, div, use_ttm=True, use_kapitza=False):
                           distributionType=UNIFORM, fieldName='',
                           magnitude=T_INI + 1.0)
 
-    # --- Field outputs: uniform intervals in TTM and DIFFUSION
+    # --- Field outputs: 0.5 ps intervals in TTM (100 intervals), every 2nd adaptive inc in DIFFUSION
     vars_ = ('NT', 'HFL', 'RFL', 'SDV') if use_ttm else ('NT', 'HFL', 'RFL')
     if 'F-Output-1' in m.fieldOutputRequests.keys():
         m.fieldOutputRequests['F-Output-1'].setValues(
-            variables=vars_, numIntervals=25)
+            variables=vars_, numIntervals=100)
     else:
         m.FieldOutputRequest(name='F-Output-1', createStepName='TTM',
-                             variables=vars_, numIntervals=25)
+                             variables=vars_, numIntervals=100)
     m.fieldOutputRequests['F-Output-1'].setValuesInStep(
-        stepName='HOMOG_X', numIntervals=1
+        stepName='DIFFUSION', frequency=2)
+    m.fieldOutputRequests['F-Output-1'].setValuesInStep(
+        stepName='HOMOG_X', frequency=1
     )
 
     # --- Job
