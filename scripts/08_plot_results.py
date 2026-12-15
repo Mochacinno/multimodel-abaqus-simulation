@@ -23,7 +23,9 @@ import math
 import os
 import re
 
-RESULTS_DIR = 'results'
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PRI_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, '..', '..'))
+RESULTS_DIR = os.path.join(PRI_DIR, 'results')
 SUMMARY_CSV = os.path.join(RESULTS_DIR, 'study_summary.csv')
 EXTRACTED_JSON = os.path.join(RESULTS_DIR, 'extracted_odb.json')
 COMPARISON_CSV = os.path.join(RESULTS_DIR, 'comparison_summary.csv')
