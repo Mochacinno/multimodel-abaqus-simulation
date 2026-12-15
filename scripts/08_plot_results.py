@@ -18,6 +18,7 @@ from __future__ import print_function
 import argparse
 import csv
 import glob
+import io
 import json
 import math
 import os
@@ -51,6 +52,11 @@ DEFAULT_PARAMS = {
 # =====================================================================
 #  LOG FILE PARSERS (.sta, .msg, .dat, study_summary.csv)
 # =====================================================================
+def _open_text(path):
+    """Open Abaqus text logs safely across Python 2/3 and Latin-1 characters (e.g. Systèmes)."""
+    return io.open(path, 'r', encoding='latin-1', errors='replace')
+
+
 def parse_sta(sta_path):
     """Return increment counts (total & per-step), cutbacks, and completion status from .sta."""
     info = {
@@ -61,7 +67,7 @@ def parse_sta(sta_path):
     }
     if not os.path.exists(sta_path):
         return info
-    with open(sta_path, 'r') as f:
+    with _open_text(sta_path) as f:
         for line in f:
             if 'COMPLETED SUCCESSFULLY' in line:
                 info['completed'] = True
@@ -80,20 +86,23 @@ def parse_sta(sta_path):
 
 
 def parse_msg(msg_path):
-    """Return total CPU time [s], wallclock time [s], and warning count from .msg."""
-    info = {'cpu_s': None, 'wall_s': None, 'warnings': 0}
+    """Return total CPU time [s], wallclock time [s], equations (NDOF), and warnings from .msg."""
+    info = {'cpu_s': None, 'wall_s': None, 'ndof': None, 'warnings': 0}
     if not os.path.exists(msg_path):
         return info
-    with open(msg_path, 'r') as f:
+    with _open_text(msg_path) as f:
         for line in f:
             if '***WARNING' in line:
                 info['warnings'] += 1
-            m = re.search(r'TOTAL CPU TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
+            m = re.search(r'(?<!ELAPSED\s)TOTAL CPU TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
             if m:
                 info['cpu_s'] = float(m.group(1))
-            mw = re.search(r'WALLCLOCK TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
+            mw = re.search(r'(?<!ELAPSED\s)WALLCLOCK TIME \(SEC\)\s*=\s*([0-9.E+-]+)', line)
             if mw:
                 info['wall_s'] = float(mw.group(1))
+            meq = re.search(r'NUMBER OF EQUATIONS\s*=\s*(\d+)', line)
+            if meq:
+                info['ndof'] = int(meq.group(1))
     return info
 
 
@@ -108,7 +117,7 @@ def parse_dat(dat_path):
     }
     if not os.path.exists(dat_path):
         return info
-    with open(dat_path, 'r') as f:
+    with _open_text(dat_path) as f:
         for line in f:
             m_n = re.search(r'NUMBER OF NODES(?:\s+IS)?\s+(\d+)', line)
             if m_n:
@@ -606,8 +615,10 @@ def compute_job_metrics(job, jdata, bench, t_ini=310.0):
     nel_inc = odb_mesh.get('elements_inc') or None
     nel_mat = odb_mesh.get('elements_mat') or None
     nnod = jdata['dat'].get('nodes') or odb_mesh.get('nodes')
-    # For DC3D10 heat transfer (1 DOF/node = NT11), fallback to nnod if .dat ndof absent
-    ndof = jdata['dat'].get('ndof') or nnod
+    # For DC3D10 heat transfer (1 DOF/node = NT11), fallback to msg equations or nnod
+    ndof = (jdata['dat'].get('ndof')
+            or jdata['msg'].get('ndof')
+            or nnod)
 
     cpu_s = jdata['msg'].get('cpu_s') or jdata['dat'].get('cpu_s')
     wall_s = jdata['msg'].get('wall_s') or jdata['dat'].get('wall_s')
@@ -835,6 +846,23 @@ def plot_all(results_dir=RESULTS_DIR, show=True):
 
     with open(p['json'], 'r') as f:
         data = json.load(f)
+
+    # Refresh plain-text logs (.dat, .msg, .sta, study_summary.csv) locally
+    # if present in results_dir, so users don't have to re-run --extract
+    # on the cluster just to pick up newly parsed mesh/NDOF/timing fields.
+    summary_meta = load_study_summary(p['summary'])
+    for job, jdata in data.items():
+        if job in summary_meta and not jdata.get('meta'):
+            jdata['meta'] = summary_meta[job]
+        dat_path = os.path.join(results_dir, job + '.dat')
+        if os.path.exists(dat_path):
+            jdata['dat'] = parse_dat(dat_path)
+        msg_path = os.path.join(results_dir, job + '.msg')
+        if os.path.exists(msg_path):
+            jdata['msg'] = parse_msg(msg_path)
+        sta_path = os.path.join(results_dir, job + '.sta')
+        if os.path.exists(sta_path):
+            jdata['sta'] = parse_sta(sta_path)
 
     # Infer parameters from first available job metadata
     params = dict(DEFAULT_PARAMS)
