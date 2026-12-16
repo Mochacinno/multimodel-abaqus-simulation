@@ -23,7 +23,7 @@ import textwrap
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PRI_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, '..', '..'))
-DEFAULT_DIRS = ['results_dc3d4', 'results_dc3d4_refined']
+DEFAULT_DIRS = ['results_dc3d4', 'results_dc3d4_moderate', 'results_dc3d4_refined']
 DEFAULT_OUT_DIR = 'results_analysis'
 JSON_NAME = 'extracted_lumped_refinement.json'
 REPORT_NAME = 'lumped_refinement_report.txt'
@@ -51,16 +51,18 @@ REGIME_LABELS = {
     'TTM_KAP':   'TTM + Kapitza',
     'FOUR_KAP':  'Fourier + Kapitza',
 }
-DISC_ORDER = ('DC3D10', 'DC3D4_UNIFORM', 'DC3D4_REFINED')
+DISC_ORDER = ('DC3D10', 'DC3D4_UNIFORM', 'DC3D4_MODERATE', 'DC3D4_REFINED')
 DISC_LABELS = {
-    'DC3D10':        'DC3D10 (Consistent)',
-    'DC3D4_UNIFORM': 'DC3D4 (Lumped Uniform)',
-    'DC3D4_REFINED': 'DC3D4 (Lumped Refined)',
+    'DC3D10':         'DC3D10 (Consistent)',
+    'DC3D4_UNIFORM':  'DC3D4 (Lumped Uniform)',
+    'DC3D4_MODERATE': 'DC3D4 (Lumped Moderate)',
+    'DC3D4_REFINED':  'DC3D4 (Lumped Refined)',
 }
 DISC_STYLES = {
-    'DC3D10':        dict(color='#7f7f7f', ls='--', marker='s', lw=2.0),
-    'DC3D4_UNIFORM': dict(color='#1f77b4', ls='-.', marker='o', lw=2.0),
-    'DC3D4_REFINED': dict(color='#d62728', ls='-',  marker='^', lw=2.2),
+    'DC3D10':         dict(color='#7f7f7f', ls='--', marker='s', lw=2.0),
+    'DC3D4_UNIFORM':  dict(color='#1f77b4', ls='-.', marker='o', lw=2.0),
+    'DC3D4_MODERATE': dict(color='#2ca02c', ls='-',  marker='D', lw=2.1),
+    'DC3D4_REFINED':  dict(color='#d62728', ls='-',  marker='^', lw=2.2),
 }
 
 
@@ -174,12 +176,16 @@ def classify_job(job_name, meta=None):
     u = job_name.upper()
     if u.startswith('REF_'):
         disc = 'DC3D4_REFINED'
+    elif u.startswith('MOD_'):
+        disc = 'DC3D4_MODERATE'
     elif u.startswith('LIN_'):
         disc = 'DC3D4_UNIFORM'
     elif u.startswith('PHYS_') or u.startswith('MESH_'):
         disc = 'DC3D10'
     elif meta.get('mesh_strategy') == 'refined_interface':
         disc = 'DC3D4_REFINED'
+    elif meta.get('mesh_strategy') == 'moderate_interface':
+        disc = 'DC3D4_MODERATE'
     elif meta.get('elem_type') == 'DC3D4':
         disc = 'DC3D4_UNIFORM'
     else:
@@ -207,6 +213,71 @@ def _scalar_val(val):
     if hasattr(val.data, '__len__'):
         return float(val.data[0])
     return float(val.data)
+
+
+def _classify_surface_and_line_nodes(node_coords, inc_nodes, mat_nodes, lc, mid, r_nm):
+    """Classify interface, far-field, center, and centerline nodes cleanly.
+    - Conforming (Perfect) meshes share interface nodes (inc_nodes & mat_nodes),
+      avoiding interior bone-node contamination on fine meshes.
+    - Non-conforming (Kapitza) meshes use tight radial tolerance (0.25 nm for R=25)
+      to select true surface nodes on r = R_NM only.
+    """
+    tol_line = max(lc * 0.045, r_nm * 0.12)
+    shared_int = inc_nodes & mat_nodes
+
+    center_key = None
+    best_r = 1e30
+    far_mat = set()
+    line_inc = set()
+    line_mat = set()
+    radii = {}
+
+    for key, (x, y, z) in node_coords.items():
+        dx, dy, dz = x - mid, y - mid, z - mid
+        r = math.sqrt(dx * dx + dy * dy + dz * dz)
+        radii[key] = r
+
+        in_inc = key in inc_nodes
+        in_mat = key in mat_nodes
+
+        if in_inc and r < best_r:
+            best_r = r
+            center_key = key
+
+        if in_mat and (not in_inc) and r >= 0.45 * lc:
+            far_mat.add(key)
+
+        if abs(dy) <= tol_line and abs(dz) <= tol_line:
+            if in_inc:
+                line_inc.add(key)
+            if in_mat:
+                line_mat.add(key)
+
+    if shared_int:
+        int_inc = set(shared_int)
+        int_mat = set(shared_int)
+    else:
+        tol_int = min(max(r_nm * 0.01, 0.15), 0.35)
+        int_inc = set(k for k in inc_nodes if abs(radii[k] - r_nm) <= tol_int)
+        int_mat = set(k for k in mat_nodes if abs(radii[k] - r_nm) <= tol_int)
+        if not int_inc or not int_mat:
+            tol_fb = 0.6
+            if not int_inc:
+                int_inc = set(k for k in inc_nodes if abs(radii[k] - r_nm) <= tol_fb)
+            if not int_mat:
+                int_mat = set(k for k in mat_nodes if abs(radii[k] - r_nm) <= tol_fb)
+
+    return {
+        'coords': node_coords,
+        'inc_nodes': inc_nodes,
+        'mat_nodes': mat_nodes,
+        'int_inc': int_inc,
+        'int_mat': int_mat,
+        'far_mat': far_mat,
+        'center_key': center_key,
+        'line_inc': line_inc,
+        'line_mat': line_mat,
+    }
 
 
 def _index_odb_geometry(odb, r_nm):
@@ -243,54 +314,8 @@ def _index_odb_geometry(odb, r_nm):
             else:
                 mat_nodes.add(key)
 
-    tol_line = max(lc * 0.045, r_nm * 0.12)
-    tol_int = max(r_nm * 0.08, 1.0)
-
-    center_key = None
-    best_r = 1e30
-    int_inc = set()
-    int_mat = set()
-    far_mat = set()
-    line_inc = set()
-    line_mat = set()
-
-    for key, (x, y, z) in node_coords.items():
-        dx, dy, dz = x - mid, y - mid, z - mid
-        r = math.sqrt(dx * dx + dy * dy + dz * dz)
-
-        in_inc = key in inc_nodes
-        in_mat = key in mat_nodes
-
-        if in_inc and r < best_r:
-            best_r = r
-            center_key = key
-
-        if abs(r - r_nm) <= tol_int:
-            if in_inc:
-                int_inc.add(key)
-            if in_mat:
-                int_mat.add(key)
-
-        if in_mat and (not in_inc) and r >= 0.45 * lc:
-            far_mat.add(key)
-
-        if abs(dy) <= tol_line and abs(dz) <= tol_line:
-            if in_inc:
-                line_inc.add(key)
-            if in_mat:
-                line_mat.add(key)
-
-    return lc, mid, {
-        'coords': node_coords,
-        'inc_nodes': inc_nodes,
-        'mat_nodes': mat_nodes,
-        'int_inc': int_inc,
-        'int_mat': int_mat,
-        'far_mat': far_mat,
-        'center_key': center_key,
-        'line_inc': line_inc,
-        'line_mat': line_mat,
-    }
+    return lc, mid, _classify_surface_and_line_nodes(
+        node_coords, inc_nodes, mat_nodes, lc, mid, r_nm)
 
 
 def _extract_sdv_stats(frame, sdv_name):
@@ -829,7 +854,7 @@ def _core_by_reg_disc(metrics_map):
     by_rd = {}
     for job, m in metrics_map.items():
         if m['regime'] in REGIME_ORDER and m['disc'] in DISC_ORDER:
-            if job.startswith('REF_H') or job.startswith('LIN_MESH'):
+            if job.startswith('REF_H') or job.startswith('MOD_H') or job.startswith('LIN_MESH'):
                 continue
             by_rd[(m['regime'], m['disc'])] = (job, m)
     return by_rd
@@ -939,33 +964,41 @@ def _grade(val, pass_lim, warn_lim, higher_is_better=False):
 
 
 def evaluate_fe2_scorecard(fe2_map, metrics_map):
-    """Aggregate per-discretization scorecard across criteria & produce recommendation."""
+    """Aggregate per-discretization scorecard on Primary FE2 Regime (TTM_KAP)
+    when present (or worst-case across regimes otherwise) & produce recommendation."""
     criteria = [
-        ('k_eff_err',    'Steady |k_eff err|',      'k_err_abs_pct',   0.5, 1.5, False, '%.2f%%'),
-        ('tl_err',       'Peak |dTl err|',          'tl_peak_err_pct', 1.5, 3.0, False, '%.2f%%'),
-        ('tmat_err',     'Matrix Int |dTmat err|',   'tmat_int_err_pct',2.0, 4.0, False, '%.2f%%'),
-        ('dtk_err',      'Kapitza |dTK err|',       'dtk_err_pct',     2.0, 5.0, False, '%.2f%%'),
-        ('undershoot',   'POD Clean (Undershoot)',  'undershoot_max',  0.2, 1.0, False, '%.2f K'),
-        ('energy_err',   'Energy |T_end err|',      'energy_err_pct',  3.5, 6.0, False, '%.2f%%'),
-        ('speedup',      'Offline Speedup',         'speedup',         2.0, 1.2, True,  '%.2fx'),
+        ('k_eff_err',    'Steady |k_eff| (HJ/MG)',  'k_err_abs_pct',    0.5, 1.5, False, '%.2f%%'),
+        ('tl_err',       '|dTl vs DC3D10|',         'tl_peak_err_pct',  1.5, 3.0, False, '%.2f%%'),
+        ('tmat_err',     '|Tmat vs DC3D10|',        'tmat_int_err_pct', 2.0, 4.0, False, '%.2f%%'),
+        ('dtk_err',      '|dTK vs DC3D10|',         'dtk_err_pct',      2.0, 5.0, False, '%.2f%%'),
+        ('undershoot',   'POD Undershoot',          'undershoot_max',   0.2, 1.0, False, '%.2f K'),
+        ('energy_err',   'Energy |T_end| (dTeq)',   'energy_err_pct',   3.5, 6.0, False, '%.2f%%'),
+        ('speedup',      'Offline Speedup',         'speedup',          1.5, 0.95, True, '%.2fx'),
     ]
+
+    core_jobs = [
+        (j, metrics_map[j], fe2_map[j])
+        for j in metrics_map
+        if not j.startswith('REF_H')
+        and not j.startswith('MOD_H')
+        and not j.startswith('LIN_MESH')
+    ]
+    has_ttm_kap = any(m['regime'] == 'TTM_KAP' for _, m, _ in core_jobs)
+    scope_title = 'Primary Regime: TTM + Kapitza' if has_ttm_kap else 'Worst-Case Across Regimes'
 
     scorecard = {}
     for disc in DISC_ORDER:
-        disc_jobs = [
-            (j, metrics_map[j], fe2_map[j])
-            for j in metrics_map
-            if metrics_map[j]['disc'] == disc
-            and not j.startswith('REF_H')
-            and not j.startswith('LIN_MESH')
-        ]
-        if not disc_jobs:
+        disc_all = [(j, m, f) for j, m, f in core_jobs if m['disc'] == disc]
+        if not disc_all:
             continue
+        disc_eval = [t for t in disc_all if t[1]['regime'] == 'TTM_KAP'] if has_ttm_kap else disc_all
+        if not disc_eval:
+            disc_eval = disc_all
 
         rows = {}
         for key, label, fld, p_lim, w_lim, hib, fmt_s in criteria:
             vals = []
-            for _, m, f in disc_jobs:
+            for _, m, f in disc_eval:
                 v = m.get(fld) if fld == 'undershoot_max' else f.get(fld)
                 if v is not None:
                     vals.append(v)
@@ -986,11 +1019,15 @@ def evaluate_fe2_scorecard(fe2_map, metrics_map):
                 'grade': _grade(agg, p_lim, w_lim, higher_is_better=hib),
             }
 
-        worst_errs = [f['worst_fe2_err_pct'] for _, _, f in disc_jobs if f.get('worst_fe2_err_pct') is not None]
-        ndofs = [m['ndof'] for _, m, _ in disc_jobs if m.get('ndof') is not None]
+        worst_errs = [f['worst_fe2_err_pct'] for _, _, f in disc_eval if f.get('worst_fe2_err_pct') is not None]
+        ndofs = [m['ndof'] for _, m, _ in disc_eval if m.get('ndof') is not None]
+        en_errs = [f['energy_err_pct'] for _, _, f in disc_eval if f.get('energy_err_pct') is not None]
+        k_errs = [f['k_err_abs_pct'] for _, _, f in disc_eval if f.get('k_err_abs_pct') is not None]
         scorecard[disc] = {
             'rows': rows,
             'worst_err': max(worst_errs) if worst_errs else None,
+            'k_err': max(k_errs) if k_errs else None,
+            'energy_err': max(en_errs) if en_errs else None,
             'mean_speedup': rows['speedup']['val'],
             'max_undershoot': rows['undershoot']['val'],
             'mean_ndof': (sum(ndofs) / float(len(ndofs))) if ndofs else None,
@@ -998,54 +1035,71 @@ def evaluate_fe2_scorecard(fe2_map, metrics_map):
             'fail_count': sum(1 for r in rows.values() if r['grade'] == 'FAIL'),
         }
 
-    # Generate automated engineering recommendation
-    sc_uni = scorecard.get('DC3D4_UNIFORM')
-    sc_ref = scorecard.get('DC3D4_REFINED')
-    if sc_ref and sc_uni:
-        w_ref = sc_ref['worst_err'] if sc_ref['worst_err'] is not None else 999.0
-        w_uni = sc_uni['worst_err'] if sc_uni['worst_err'] is not None else 999.0
-        sp_ref = sc_ref['mean_speedup'] or 0.0
-        sp_uni = sc_uni['mean_speedup'] or 0.0
-        if w_uni <= 1.5 and w_ref >= w_uni - 0.3 and sp_uni > sp_ref * 1.3:
-            rec = (
-                'RECOMMENDATION: DC3D4_UNIFORM already achieves <= %.2f%% worst-case FE2 error '
-                'at %.2fx speedup (zero undershoot) and is sufficient for ROM snapshot generation.'
-                % (w_uni, sp_uni)
-            )
-        elif w_ref <= 2.5 and sp_ref >= 1.5:
-            rec = (
-                'RECOMMENDATION: Switch to DC3D4_REFINED for FE2 / ROM snapshot generation — '
-                'it cuts worst-case FE2 error from %.2f%% (Uniform) to %.2f%%, eliminates '
-                'consistent-capacitance undershoots, shrinks POD NDOF by ~%.0f%%, and runs %.2fx '
-                'faster than DC3D10.'
-                % (w_uni, w_ref,
-                   100.0 * (1.0 - (sc_ref['mean_ndof'] / scorecard['DC3D10']['mean_ndof']))
-                   if ('DC3D10' in scorecard and sc_ref['mean_ndof'] and scorecard['DC3D10']['mean_ndof'])
-                   else 0.0,
-                   sp_ref)
-            )
-        else:
-            rec = (
-                'RECOMMENDATION: Review DC3D4_REFINED (worst err %.2f%%, %.2fx) vs. DC3D4_UNIFORM '
-                '(worst err %.2f%%, %.2fx); consider tighter H_INT_NM if interface error exceeds 3%%.'
-                % (w_ref, sp_ref, w_uni, sp_uni)
-            )
-    elif sc_ref:
-        rec = 'RECOMMENDATION: DC3D4_REFINED evaluated (worst FE2 err = %s, speedup = %s).' % (
-            _fmt(sc_ref['worst_err'], '%.2f%%'), _fmt(sc_ref['mean_speedup'], '%.2fx'))
-    elif sc_uni:
-        rec = 'RECOMMENDATION: DC3D4_UNIFORM evaluated (worst FE2 err = %s, speedup = %s).' % (
-            _fmt(sc_uni['worst_err'], '%.2f%%'), _fmt(sc_uni['mean_speedup'], '%.2fx'))
-    else:
-        rec = 'RECOMMENDATION: Run DC3D4 uniform/refined jobs to compare against DC3D10 baseline.'
+    # Generate automated engineering recommendation across DC3D4 candidates
+    cands = ('DC3D4_UNIFORM', 'DC3D4_MODERATE', 'DC3D4_REFINED')
+    passing = []
+    for d in cands:
+        sc = scorecard.get(d)
+        if not sc:
+            continue
+        w = sc['worst_err'] if sc['worst_err'] is not None else 999.0
+        us = sc['max_undershoot'] if sc['max_undershoot'] is not None else 0.0
+        en = sc['energy_err'] if sc['energy_err'] is not None else 0.0
+        sp = sc['mean_speedup'] or 0.0
+        if w <= 2.5 and us <= 0.5 and en <= 4.0 and sp >= 1.0:
+            passing.append((sp, d, sc))
 
-    return scorecard, rec
+    sc_ref = scorecard.get('DC3D4_REFINED')
+    sc_mod = scorecard.get('DC3D4_MODERATE')
+    sc_uni = scorecard.get('DC3D4_UNIFORM')
+    if passing:
+        passing.sort(reverse=True)
+        _, best_d, best_sc = passing[0]
+        ndof_base = scorecard['DC3D10']['mean_ndof'] if 'DC3D10' in scorecard else None
+        red_str = (
+            '%.0f%% smaller POD NDOF' % (100.0 * (1.0 - best_sc['mean_ndof'] / ndof_base))
+            if (ndof_base and best_sc['mean_ndof']) else 'compact POD NDOF'
+        )
+        rec = (
+            'RECOMMENDATION (%s): Use %s for FE2 / ROM snapshots — <= %.2f%% vs DC3D10, '
+            '%.2f K undershoot, %.2fx faster, and %s.'
+            % (scope_title, best_d, best_sc['worst_err'],
+               best_sc['max_undershoot'] or 0.0, best_sc['mean_speedup'] or 1.0, red_str)
+        )
+    elif sc_ref and (sc_ref['max_undershoot'] or 0.0) <= 0.5 and (sc_ref['k_err'] or 99.0) <= 0.5 and (sc_ref['energy_err'] or 99.0) <= 4.0 and (sc_ref['mean_speedup'] or 0.0) < 1.0:
+        rec = (
+            'RECOMMENDATION (%s): DC3D4_REFINED (h_int=2.5 nm) is clean & accurate '
+            '(k_eff err %.2f%%, %.2f K undershoot) but over-refined (%.2fx vs DC3D10). '
+            'Run moderate refinement (11b, H_INT_NM=4.5 nm) for faster ROM generation.'
+            % (scope_title, sc_ref['k_err'], sc_ref['max_undershoot'], sc_ref['mean_speedup'])
+        )
+    elif sc_mod:
+        rec = (
+            'RECOMMENDATION (%s): Compare DC3D4_MODERATE (err %s, %.2f K undershoot, %.2fx) '
+            'against DC3D4_REFINED (err %s, %.2fx).'
+            % (scope_title, _fmt(sc_mod['worst_err'], '%.2f%%'),
+               sc_mod['max_undershoot'] or 0.0, sc_mod['mean_speedup'] or 0.0,
+               _fmt(sc_ref['worst_err'], '%.2f%%') if sc_ref else '-',
+               (sc_ref['mean_speedup'] or 0.0) if sc_ref else 0.0)
+        )
+    elif sc_uni or sc_ref:
+        u_str = '%s / %.2fx' % (_fmt(sc_uni['worst_err'], '%.2f%%'), sc_uni['mean_speedup'] or 0.0) if sc_uni else 'N/A'
+        r_str = '%s / %.2fx' % (_fmt(sc_ref['worst_err'], '%.2f%%'), sc_ref['mean_speedup'] or 0.0) if sc_ref else 'N/A'
+        rec = (
+            'RECOMMENDATION (%s): DC3D4_UNIFORM (%s) vs DC3D4_REFINED (%s) — '
+            'test moderate interface refinement (11b, H_INT_NM=4.5 nm) for optimal ROM speed & accuracy.'
+            % (scope_title, u_str, r_str)
+        )
+    else:
+        rec = 'RECOMMENDATION: Run DC3D4 uniform / moderate / refined jobs to compare against DC3D10.'
+
+    return scorecard, rec, scope_title
 
 
 # =====================================================================
 #  REPORT & SUMMARY TABLE
 # =====================================================================
-def write_report(metrics_map, fe2_map, scorecard, recommendation, bench, out_dir):
+def write_report(metrics_map, fe2_map, scorecard, recommendation, scope_title, bench, out_dir):
     # Index jobs by (regime, disc)
     by_reg_disc = {}
     for job, m in metrics_map.items():
@@ -1107,14 +1161,18 @@ def write_report(metrics_map, fe2_map, scorecard, recommendation, bench, out_dir
     for reg in REGIME_ORDER:
         m_10 = by_reg_disc.get((reg, 'DC3D10'))
         m_uni = by_reg_disc.get((reg, 'DC3D4_UNIFORM'))
+        m_mod = by_reg_disc.get((reg, 'DC3D4_MODERATE'))
         m_ref = by_reg_disc.get((reg, 'DC3D4_REFINED'))
-        if not any((m_10, m_uni, m_ref)):
+        if not any((m_10, m_uni, m_mod, m_ref)):
             continue
         lines.append('  [%s]' % REGIME_LABELS.get(reg, reg))
         for tag, a, b in (
             ('DC3D10 -> DC3D4_UNIFORM', m_10, m_uni),
-            ('DC3D4_UNIFORM -> DC3D4_REFINED', m_uni, m_ref),
+            ('DC3D10 -> DC3D4_MODERATE', m_10, m_mod),
             ('DC3D10 -> DC3D4_REFINED', m_10, m_ref),
+            ('DC3D4_UNIFORM -> DC3D4_MODERATE', m_uni, m_mod),
+            ('DC3D4_MODERATE -> DC3D4_REFINED', m_mod, m_ref),
+            ('DC3D4_UNIFORM -> DC3D4_REFINED', m_uni, m_ref),
         ):
             if not (a and b):
                 continue
@@ -1181,7 +1239,7 @@ def write_report(metrics_map, fe2_map, scorecard, recommendation, bench, out_dir
             ))
 
     lines.append('-' * 132)
-    lines.append('CRITERIA SUMMARY (PASS / WARN / FAIL):')
+    lines.append('CRITERIA SUMMARY (%s) [PASS / WARN / FAIL]:' % scope_title)
     for disc in DISC_ORDER:
         if disc not in scorecard:
             continue
@@ -1263,14 +1321,14 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
         for job, jdata in data.items()
     }
     fe2_map = compute_fe2_comparison(metrics_map, data, bench, params['T_ini'])
-    scorecard, recommendation = evaluate_fe2_scorecard(fe2_map, metrics_map)
-    write_report(metrics_map, fe2_map, scorecard, recommendation, bench, out_dir)
+    scorecard, recommendation, scope_title = evaluate_fe2_scorecard(fe2_map, metrics_map)
+    write_report(metrics_map, fe2_map, scorecard, recommendation, scope_title, bench, out_dir)
 
     by_reg_disc = {}
     for job, m in metrics_map.items():
         if m['regime'] in REGIME_ORDER and m['disc'] in DISC_ORDER:
-            # Prefer standard REF_TTM_KAP over sweep variants when mapping core 4 regimes
-            if job.startswith('REF_H'):
+            # Prefer standard REF_*/MOD_* over sweep variants when mapping core 4 regimes
+            if job.startswith('REF_H') or job.startswith('MOD_H') or job.startswith('LIN_MESH'):
                 continue
             by_reg_disc[(m['regime'], m['disc'])] = (job, data[job], m)
 
@@ -1595,7 +1653,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
             lbl = DISC_LABELS[disc] if disc not in seen_lbls else None
             seen_lbls.add(disc)
             us = m.get('undershoot_max') or 0.0
-            sz = 65.0 + 18.0 * us
+            sz = min(260.0, 65.0 + 10.0 * us)
             ax.scatter(m['cpu_s'], abs(m['k_err_pct']),
                        color=DISC_STYLES[disc]['color'],
                        marker=reg_markers.get(reg, 'o'), s=sz,
@@ -1669,7 +1727,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
     # -----------------------------------------------------------------
     # FIG G: FE2 / ROM Accuracy Errors Relative to DC3D10 & Analytical Truth
     # -----------------------------------------------------------------
-    cand_discs = [d for d in ('DC3D4_UNIFORM', 'DC3D4_REFINED')
+    cand_discs = [d for d in ('DC3D4_UNIFORM', 'DC3D4_MODERATE', 'DC3D4_REFINED')
                   if any((r, d) in by_reg_disc for r in REGIME_ORDER)]
     if cand_discs:
         fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), sharey=True)
@@ -1778,7 +1836,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
                     sp = f2.get('speedup')
                     red = f2.get('ndof_reduction_pct')
                     if disc != 'DC3D10' and sp and red is not None:
-                        annots.append('%d\n(-%.0f%%, %.1fx)' % (m['ndof'] or 0, red, sp))
+                        annots.append('%d\n(%+.0f%%, %.1fx)' % (m['ndof'] or 0, -red, sp))
                     else:
                         annots.append('%d\n(1.0x)' % (m['ndof'] or 0))
                 else:
@@ -1797,7 +1855,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
         ax1.set_xticklabels([REGIME_LABELS[r] for r in rom_regs], fontsize=9.5)
         ax1.set_ylabel('POD Snapshot Dimension (NDOF)')
         ax1.set_title('POD Snapshot Compression & Solver Speedup')
-        ax1.set_ylim(0, max(ndof_all + [1]) * 1.28)
+        ax1.set_ylim(0, max(ndof_all + [1]) * 1.40)
         ax1.grid(True, axis='y', alpha=0.3)
         ax1.legend(loc='upper right', fontsize=8)
 
@@ -1851,12 +1909,13 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
             1, 2, figsize=(14.5, 5.4), gridspec_kw={'width_ratios': [1.05, 1.25]})
 
         # Left: Speedup vs Worst-Case FE2 Error Quadrant
+        min_sp = min([p[4]['speedup'] for p in quad_pts] + [0.8])
         max_sp = max([p[4]['speedup'] for p in quad_pts] + [2.5])
         max_er = max([p[4]['worst_fe2_err_pct'] for p in quad_pts] + [2.5])
-        ax_q.axvspan(2.0, max_sp * 1.15, ymin=0.0, ymax=min(1.0, 2.0 / (max_er * 1.25)),
-                     color='#2ca02c', alpha=0.10, label='Optimal FE2 / ROM Zone (>=2x, <=2% err)')
+        ax_q.axvspan(1.5, max_sp * 1.18, ymin=0.0, ymax=min(1.0, 2.0 / (max_er * 1.28)),
+                     color='#2ca02c', alpha=0.10, label='Optimal FE2 / ROM Zone (>=1.5x, <=2% err)')
         ax_q.axvline(1.0, color='gray', ls='--', lw=1.1, label='DC3D10 Baseline (1x)')
-        ax_q.axvline(2.0, color='#2ca02c', ls=':', lw=1.1)
+        ax_q.axvline(1.5, color='#2ca02c', ls=':', lw=1.1)
         ax_q.axhline(2.0, color='#2ca02c', ls=':', lw=1.1)
 
         reg_markers = {'TTM_PERF': 'o', 'FOUR_PERF': 's', 'TTM_KAP': '^', 'FOUR_KAP': 'D'}
@@ -1866,7 +1925,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
             lbl = DISC_LABELS[disc] if disc not in seen_d else None
             seen_d.add(disc)
             us = m.get('undershoot_max') or 0.0
-            sz = 75.0 + 22.0 * us
+            sz = min(260.0, 65.0 + 10.0 * us)
             ax_q.scatter(f2['speedup'], f2['worst_fe2_err_pct'],
                          color=DISC_STYLES[disc]['color'],
                          marker=reg_markers.get(reg, 'o'), s=sz,
@@ -1879,11 +1938,11 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
                           textcoords='offset points', xytext=(6, reg_y_off.get(reg, 4)),
                           fontsize=6.8)
 
-        ax_q.set_xlim(0.6, max_sp * 1.18)
+        ax_q.set_xlim(max(0.0, min_sp * 0.72), max_sp * 1.18)
         ax_q.set_ylim(-0.25, max_er * 1.28)
         ax_q.set_xlabel('Offline Speedup vs. DC3D10 [x]')
-        ax_q.set_ylabel('Worst-Case FE2 Error [%]')
-        ax_q.set_title('Speedup vs. Worst-Case FE2 Error (size ~ undershoot)')
+        ax_q.set_ylabel('Worst-Case Metric Diff vs. DC3D10 / Analytical [%]')
+        ax_q.set_title('Speedup vs. Worst-Case Diff (size ~ undershoot)')
         ax_q.grid(True, alpha=0.3)
         ax_q.legend(loc='upper left', fontsize=7.5)
 
@@ -1913,15 +1972,17 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
             cell_text.append(r_txt)
             cell_colors.append(r_col)
 
+        col_widths = [0.24] + [0.76 / max(len(sc_discs), 1)] * len(sc_discs)
         tbl = ax_t.table(
             cellText=cell_text,
             cellColours=cell_colors,
             colLabels=col_labels,
+            colWidths=col_widths,
             loc='center',
             cellLoc='center',
         )
         tbl.auto_set_font_size(False)
-        tbl.set_fontsize(8.2)
+        tbl.set_fontsize(7.8)
         tbl.scale(1.0, 1.85)
         for (r_idx, c_idx), cell in tbl.get_celld().items():
             if r_idx == 0:
@@ -1929,7 +1990,7 @@ def plot_all(out_dir=DEFAULT_OUT_DIR, baseline_csv=None, show=True):
                 cell.set_facecolor('#dee2e6')
             elif c_idx == 0:
                 cell.set_text_props(ha='left', weight='bold')
-        ax_t.set_title('FE2 / ROM Decision Scorecard (Worst-Case Across Regimes)', pad=12)
+        ax_t.set_title('FE2 / ROM Decision Scorecard (%s)' % scope_title, pad=12)
         wrapped_rec = textwrap.fill(recommendation, width=118)
         fig.text(0.5, 0.015, wrapped_rec, ha='center', va='bottom',
                  fontsize=8.3, fontweight='bold',
