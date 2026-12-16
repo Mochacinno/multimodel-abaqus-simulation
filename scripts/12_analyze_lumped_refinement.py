@@ -19,6 +19,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import textwrap
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -321,16 +323,74 @@ def _index_odb_geometry(odb, r_nm):
 def _extract_sdv_stats(frame, sdv_name):
     if sdv_name not in frame.fieldOutputs.keys():
         return None, None
-    vals = [_scalar_val(v) for v in frame.fieldOutputs[sdv_name].values]
+    fo = frame.fieldOutputs[sdv_name]
+    try:
+        blocks = getattr(fo, 'bulkDataBlocks', None)
+        if blocks:
+            total_sum = 0.0
+            total_cnt = 0
+            max_val = None
+            for blk in blocks:
+                arr = getattr(blk, 'data', None)
+                if arr is None or arr.size == 0:
+                    continue
+                total_sum += float(arr.sum())
+                total_cnt += int(arr.size)
+                bmax = float(arr.max())
+                if max_val is None or bmax > max_val:
+                    max_val = bmax
+            if total_cnt > 0:
+                return total_sum / float(total_cnt), max_val
+    except Exception:
+        pass
+
+    vals = [_scalar_val(v) for v in fo.values]
     if not vals:
         return None, None
     return sum(vals) / float(len(vals)), max(vals)
+
+
+def _finalize_nt_stats(inc_sum, inc_cnt, inc_min, inc_max,
+                       mat_sum, mat_cnt, mat_min, mat_max,
+                       ii_sum, ii_cnt, im_sum, im_cnt,
+                       far_sum, far_cnt, t_center, prof_inc, prof_mat):
+    prof_inc.sort(key=lambda p: p[0])
+    prof_mat.sort(key=lambda p: p[0])
+
+    t_inc_mean = (inc_sum / float(inc_cnt)) if inc_cnt > 0 else None
+    t_mat_mean = (mat_sum / float(mat_cnt)) if mat_cnt > 0 else None
+    t_ii = (ii_sum / float(ii_cnt)) if ii_cnt > 0 else None
+    t_im = (im_sum / float(im_cnt)) if im_cnt > 0 else None
+    t_far = (far_sum / float(far_cnt)) if far_cnt > 0 else None
+
+    dt_kap = (t_ii - t_im) if (t_ii is not None and t_im is not None) else None
+    dt_inc_spread = (inc_max - inc_min) if (inc_max is not None and inc_min is not None) else None
+    t_mat_bl_drop = (t_im - t_far) if (t_im is not None and t_far is not None) else None
+
+    return {
+        't_inc_mean': t_inc_mean,
+        't_inc_min': inc_min,
+        't_inc_max': inc_max,
+        'dt_inc_spread': dt_inc_spread,
+        't_inc_center': t_center,
+        't_mat_mean': t_mat_mean,
+        't_mat_min': mat_min,
+        't_mat_max': mat_max,
+        't_mat_far': t_far,
+        't_int_inc': t_ii,
+        't_int_mat': t_im,
+        't_mat_bl_drop': t_mat_bl_drop,
+        'dt_kapitza': dt_kap,
+        'profile_inc': prof_inc,
+        'profile_mat': prof_mat,
+    }
 
 
 def _extract_frame_nt(frame, geom):
     if 'NT11' not in frame.fieldOutputs.keys():
         return None
 
+    fo = frame.fieldOutputs['NT11']
     coords = geom['coords']
     inc_nodes = geom['inc_nodes']
     mat_nodes = geom['mat_nodes']
@@ -341,16 +401,124 @@ def _extract_frame_nt(frame, geom):
     line_inc = geom['line_inc']
     line_mat = geom['line_mat']
 
-    t_inc_vals = []
-    t_mat_vals = []
-    t_int_inc_vals = []
-    t_int_mat_vals = []
-    t_far_vals = []
-    t_center = None
+    # Fast vectorized path via Abaqus bulkDataBlocks + NumPy
+    try:
+        blocks = getattr(fo, 'bulkDataBlocks', None)
+        if blocks:
+            import numpy as np
+            cache = geom.setdefault('_blk_cache', {})
+
+            inc_sum = mat_sum = ii_sum = im_sum = far_sum = 0.0
+            inc_cnt = mat_cnt = ii_cnt = im_cnt = far_cnt = 0
+            inc_min = inc_max = mat_min = mat_max = t_center = None
+            prof_inc = []
+            prof_mat = []
+            used_blocks = False
+
+            for blk in blocks:
+                inst = getattr(blk, 'instance', None)
+                inst_name = inst.name if inst is not None else None
+                labels_arr = getattr(blk, 'nodeLabels', None)
+                data_arr = getattr(blk, 'data', None)
+                if not inst_name or labels_arr is None or data_arr is None or data_arr.size == 0:
+                    continue
+                used_blocks = True
+                lkey = labels_arr.tobytes() if hasattr(labels_arr, 'tobytes') else labels_arr.tostring()
+                ckey = (inst_name, lkey)
+                entry = cache.get(ckey)
+                if entry is None:
+                    i_inc, i_mat, i_ii, i_im, i_far = [], [], [], [], []
+                    i_center = None
+                    li_pairs, lm_pairs = [], []
+                    for idx, lbl in enumerate(labels_arr.tolist()):
+                        key = (inst_name, int(lbl))
+                        if key in inc_nodes:
+                            i_inc.append(idx)
+                        if key in mat_nodes:
+                            i_mat.append(idx)
+                        if key in int_inc:
+                            i_ii.append(idx)
+                        if key in int_mat:
+                            i_im.append(idx)
+                        if key in far_mat:
+                            i_far.append(idx)
+                        if key == center_key:
+                            i_center = idx
+                        if key in line_inc:
+                            li_pairs.append((coords[key][0], idx))
+                        if key in line_mat:
+                            lm_pairs.append((coords[key][0], idx))
+                    li_pairs.sort(key=lambda p: p[0])
+                    lm_pairs.sort(key=lambda p: p[0])
+                    entry = {
+                        'inc': np.array(i_inc, dtype=np.int32),
+                        'mat': np.array(i_mat, dtype=np.int32),
+                        'int_inc': np.array(i_ii, dtype=np.int32),
+                        'int_mat': np.array(i_im, dtype=np.int32),
+                        'far': np.array(i_far, dtype=np.int32),
+                        'center': i_center,
+                        'line_inc_x': [round(p[0], 3) for p in li_pairs],
+                        'line_inc_idx': np.array([p[1] for p in li_pairs], dtype=np.int32),
+                        'line_mat_x': [round(p[0], 3) for p in lm_pairs],
+                        'line_mat_idx': np.array([p[1] for p in lm_pairs], dtype=np.int32),
+                    }
+                    cache[ckey] = entry
+
+                arr = data_arr[:, 0] if data_arr.ndim == 2 else data_arr.ravel()
+                if entry['inc'].size > 0:
+                    sub = arr[entry['inc']]
+                    inc_sum += float(sub.sum())
+                    inc_cnt += int(sub.size)
+                    smin, smax = float(sub.min()), float(sub.max())
+                    inc_min = smin if (inc_min is None or smin < inc_min) else inc_min
+                    inc_max = smax if (inc_max is None or smax > inc_max) else inc_max
+                if entry['mat'].size > 0:
+                    sub = arr[entry['mat']]
+                    mat_sum += float(sub.sum())
+                    mat_cnt += int(sub.size)
+                    smin, smax = float(sub.min()), float(sub.max())
+                    mat_min = smin if (mat_min is None or smin < mat_min) else mat_min
+                    mat_max = smax if (mat_max is None or smax > mat_max) else mat_max
+                if entry['int_inc'].size > 0:
+                    sub = arr[entry['int_inc']]
+                    ii_sum += float(sub.sum())
+                    ii_cnt += int(sub.size)
+                if entry['int_mat'].size > 0:
+                    sub = arr[entry['int_mat']]
+                    im_sum += float(sub.sum())
+                    im_cnt += int(sub.size)
+                if entry['far'].size > 0:
+                    sub = arr[entry['far']]
+                    far_sum += float(sub.sum())
+                    far_cnt += int(sub.size)
+                if entry['center'] is not None:
+                    t_center = float(arr[entry['center']])
+                if entry['line_inc_idx'].size > 0:
+                    ys = arr[entry['line_inc_idx']].tolist()
+                    prof_inc.extend(
+                        (x, round(float(y), 4)) for x, y in zip(entry['line_inc_x'], ys))
+                if entry['line_mat_idx'].size > 0:
+                    ys = arr[entry['line_mat_idx']].tolist()
+                    prof_mat.extend(
+                        (x, round(float(y), 4)) for x, y in zip(entry['line_mat_x'], ys))
+
+            if used_blocks:
+                return _finalize_nt_stats(
+                    inc_sum, inc_cnt, inc_min, inc_max,
+                    mat_sum, mat_cnt, mat_min, mat_max,
+                    ii_sum, ii_cnt, im_sum, im_cnt,
+                    far_sum, far_cnt, t_center, prof_inc, prof_mat)
+    except Exception:
+        pass
+
+    # Fallback path via Python FieldValue objects
+    inc_sum = mat_sum = ii_sum = im_sum = far_sum = 0.0
+    inc_cnt = mat_cnt = ii_cnt = im_cnt = far_cnt = 0
+    inc_min = inc_max = mat_min = mat_max = t_center = None
     prof_inc = []
     prof_mat = []
 
-    for val in frame.fieldOutputs['NT11'].values:
+    for val in fo.values:
         inst_name = val.instance.name if val.instance else None
         if not inst_name:
             continue
@@ -358,62 +526,36 @@ def _extract_frame_nt(frame, geom):
         temp = _scalar_val(val)
 
         if key in inc_nodes:
-            t_inc_vals.append(temp)
+            inc_sum += temp
+            inc_cnt += 1
+            inc_min = temp if (inc_min is None or temp < inc_min) else inc_min
+            inc_max = temp if (inc_max is None or temp > inc_max) else inc_max
         if key in mat_nodes:
-            t_mat_vals.append(temp)
+            mat_sum += temp
+            mat_cnt += 1
+            mat_min = temp if (mat_min is None or temp < mat_min) else mat_min
+            mat_max = temp if (mat_max is None or temp > mat_max) else mat_max
         if key in int_inc:
-            t_int_inc_vals.append(temp)
+            ii_sum += temp
+            ii_cnt += 1
         if key in int_mat:
-            t_int_mat_vals.append(temp)
+            im_sum += temp
+            im_cnt += 1
         if key in far_mat:
-            t_far_vals.append(temp)
+            far_sum += temp
+            far_cnt += 1
         if key == center_key:
             t_center = temp
         if key in line_inc:
-            prof_inc.append((coords[key][0], temp))
+            prof_inc.append((round(coords[key][0], 3), round(temp, 4)))
         if key in line_mat:
-            prof_mat.append((coords[key][0], temp))
+            prof_mat.append((round(coords[key][0], 3), round(temp, 4)))
 
-    prof_inc.sort(key=lambda p: p[0])
-    prof_mat.sort(key=lambda p: p[0])
-
-    def _mean(arr):
-        return (sum(arr) / float(len(arr))) if arr else None
-
-    def _min(arr):
-        return min(arr) if arr else None
-
-    def _max(arr):
-        return max(arr) if arr else None
-
-    t_inc_min = _min(t_inc_vals)
-    t_inc_max = _max(t_inc_vals)
-    t_mat_min = _min(t_mat_vals)
-    t_ii = _mean(t_int_inc_vals)
-    t_im = _mean(t_int_mat_vals)
-    t_far = _mean(t_far_vals)
-
-    dt_kap = (t_ii - t_im) if (t_ii is not None and t_im is not None) else None
-    dt_inc_spread = (t_inc_max - t_inc_min) if (t_inc_max is not None and t_inc_min is not None) else None
-    t_mat_bl_drop = (t_im - t_far) if (t_im is not None and t_far is not None) else None
-
-    return {
-        't_inc_mean': _mean(t_inc_vals),
-        't_inc_min': t_inc_min,
-        't_inc_max': t_inc_max,
-        'dt_inc_spread': dt_inc_spread,
-        't_inc_center': t_center,
-        't_mat_mean': _mean(t_mat_vals),
-        't_mat_min': t_mat_min,
-        't_mat_max': _max(t_mat_vals),
-        't_mat_far': t_far,
-        't_int_inc': t_ii,
-        't_int_mat': t_im,
-        't_mat_bl_drop': t_mat_bl_drop,
-        'dt_kapitza': dt_kap,
-        'profile_inc': prof_inc,
-        'profile_mat': prof_mat,
-    }
+    return _finalize_nt_stats(
+        inc_sum, inc_cnt, inc_min, inc_max,
+        mat_sum, mat_cnt, mat_min, mat_max,
+        ii_sum, ii_cnt, im_sum, im_cnt,
+        far_sum, far_cnt, t_center, prof_inc, prof_mat)
 
 
 def _resolve_dir(d):
@@ -425,15 +567,154 @@ def _resolve_dir(d):
     return os.path.abspath(d)
 
 
-def extract_all(dirs, baseline_dir=None, out_dir=DEFAULT_OUT_DIR):
+def _write_json_atomic(path, obj):
+    """Write compact JSON via temporary file + move (Python 2.7 & 3 safe)."""
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        json.dump(obj, f, separators=(',', ':'))
+    shutil.move(tmp_path, path)
+
+
+def _extract_single_odb(odb_path, rdir, job, meta, open_odb_fn):
+    """Open one ODB, extract all step/mesh/SDV summaries, and always close."""
+    odb = open_odb_fn(odb_path, readOnly=True)
+    try:
+        r_nm = meta.get('R_nm', DEFAULT_PARAMS['R_nm'])
+        lc, mid, geom = _index_odb_geometry(odb, r_nm)
+
+        odb_nodes = sum(len(inst.nodes) for inst in odb.rootAssembly.instances.values())
+        odb_elems = sum(len(inst.elements) for inst in odb.rootAssembly.instances.values())
+        odb_elems_inc = 0
+        odb_elems_mat = 0
+        for inst in odb.rootAssembly.instances.values():
+            if 'OR' in inst.elementSets.keys():
+                odb_elems_inc += len(inst.elementSets['OR'].elements)
+            if 'MATRICE' in inst.elementSets.keys():
+                odb_elems_mat += len(inst.elementSets['MATRICE'].elements)
+
+        job_data = {
+            'source': 'odb',
+            'source_dir': rdir,
+            'lc': lc,
+            'r_nm': r_nm,
+            'meta': meta,
+            'odb_mesh': {
+                'nodes': odb_nodes,
+                'elements': odb_elems,
+                'elements_inc': odb_elems_inc,
+                'elements_mat': odb_elems_mat,
+            },
+            'sta': parse_sta(os.path.join(rdir, job + '.sta')),
+            'msg': parse_msg(os.path.join(rdir, job + '.msg')),
+            'dat': parse_dat(os.path.join(rdir, job + '.dat')),
+            'k_eff': None,
+            'q_x0': None,
+            'q_x1': None,
+            'homog_profile_inc': [],
+            'homog_profile_mat': [],
+            'steps': {},
+        }
+
+        if 'HOMOG_X' in odb.steps.keys():
+            fr = odb.steps['HOMOG_X'].frames[-1]
+            rfl_key = None
+            for cand in ('RFL11', 'RFL'):
+                if cand in fr.fieldOutputs.keys():
+                    rfl_key = cand
+                    break
+            if rfl_key is not None:
+                nsets = odb.rootAssembly.nodeSets
+                for sname, out_k in (('X0', 'q_x0'), ('X1', 'q_x1')):
+                    if sname in nsets.keys():
+                        sub = fr.fieldOutputs[rfl_key].getSubset(region=nsets[sname])
+                        job_data[out_k] = sum(_scalar_val(v) for v in sub.values)
+                if job_data['q_x1'] is not None:
+                    job_data['k_eff'] = abs(job_data['q_x1']) / (lc * 1.0)
+                elif job_data['q_x0'] is not None:
+                    job_data['k_eff'] = abs(job_data['q_x0']) / (lc * 1.0)
+
+            h_nt = _extract_frame_nt(fr, geom)
+            if h_nt is not None:
+                job_data['homog_profile_inc'] = h_nt['profile_inc']
+                job_data['homog_profile_mat'] = h_nt['profile_mat']
+
+        t_offset = 0.0
+        for sname in ('TTM', 'DIFFUSION'):
+            if sname not in odb.steps.keys():
+                continue
+            step = odb.steps[sname]
+            frames_out = []
+            last_step_t = 0.0
+            for fr in step.frames:
+                nt_stats = _extract_frame_nt(fr, geom)
+                if nt_stats is None:
+                    continue
+                t_step = float(fr.frameValue)
+                last_step_t = t_step
+                te_mean, te_max = _extract_sdv_stats(fr, 'SDV1')
+                g_mean, g_max = _extract_sdv_stats(fr, 'SDV2')
+                s_mean, s_max = _extract_sdv_stats(fr, 'SDV3')
+                ke_mean, ke_max = _extract_sdv_stats(fr, 'SDV4')
+
+                rec = {
+                    'time': t_step,
+                    'time_total': t_offset + t_step,
+                    'te_mean': te_mean,
+                    'te_max': te_max,
+                    'g_ep_mean': g_mean,
+                    'g_ep_max': g_max,
+                    's_laser_mean': s_mean,
+                    'ke_mean': ke_mean,
+                    'ke_max': ke_max,
+                }
+                rec.update(nt_stats)
+                frames_out.append(rec)
+            job_data['steps'][sname] = frames_out
+            t_offset += last_step_t
+
+        return job_data
+    finally:
+        odb.close()
+
+
+def _extract_via_local_copy(odb_path, rdir, job, meta, open_odb_fn):
+    """Copy an ODB to local temporary storage before opening (avoids SMB timeouts)."""
+    tmp_dir = tempfile.mkdtemp(prefix='odb_stage_')
+    try:
+        local_odb = os.path.join(tmp_dir, os.path.basename(odb_path))
+        shutil.copy2(odb_path, local_odb)
+        return _extract_single_odb(local_odb, rdir, job, meta, open_odb_fn)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def extract_all(dirs, baseline_dir=None, out_dir=DEFAULT_OUT_DIR,
+                local_copy=False, resume=False):
     """Run inside `abaqus python` across multiple result directories."""
     from odbAccess import openOdb
+
+    out_abs = os.path.abspath(out_dir)
+    if not os.path.exists(out_abs):
+        os.makedirs(out_abs)
+    json_path = os.path.join(out_abs, JSON_NAME)
+
+    data = {}
+    if resume and os.path.exists(json_path):
+        try:
+            with open(json_path, 'r') as f:
+                data = json.load(f)
+            print('Resuming from %s (%d already extracted)' % (json_path, len(data)))
+        except Exception as exc:
+            print('WARNING: Could not load existing %s (%s); starting fresh.' % (json_path, exc))
+            data = {}
 
     scan_dirs = list(dirs)
     if baseline_dir:
         scan_dirs.append(baseline_dir)
 
-    data = {}
+    extracted_now = 0
+    failed_jobs = []
+
     for d in scan_dirs:
         rdir = _resolve_dir(d)
         if not os.path.exists(rdir):
@@ -445,113 +726,43 @@ def extract_all(dirs, baseline_dir=None, out_dir=DEFAULT_OUT_DIR):
 
         for odb_path in odb_files:
             job = os.path.splitext(os.path.basename(odb_path))[0]
-            print('  Extracting %s ...' % job)
-            odb = openOdb(odb_path, readOnly=True)
+            if resume and job in data:
+                print('  Skipping already-extracted %s (--resume)' % job)
+                continue
 
             meta = summary_meta.get(job, {})
-            r_nm = meta.get('R_nm', DEFAULT_PARAMS['R_nm'])
-            lc, mid, geom = _index_odb_geometry(odb, r_nm)
+            job_data = None
+            if local_copy:
+                print('  Extracting %s (via local temp copy)...' % job)
+                try:
+                    job_data = _extract_via_local_copy(odb_path, rdir, job, meta, openOdb)
+                except Exception as exc:
+                    print('  ERROR: Failed to extract %s via local copy: %s' % (job, exc))
+                    failed_jobs.append((job, str(exc)))
+            else:
+                print('  Extracting %s ...' % job)
+                try:
+                    job_data = _extract_single_odb(odb_path, rdir, job, meta, openOdb)
+                except Exception as exc:
+                    print('  WARNING: Direct read failed for %s (%s). Retrying via local temp copy...' % (job, exc))
+                    try:
+                        job_data = _extract_via_local_copy(odb_path, rdir, job, meta, openOdb)
+                    except Exception as retry_exc:
+                        print('  ERROR: Failed to extract %s after retry: %s' % (job, retry_exc))
+                        failed_jobs.append((job, str(retry_exc)))
 
-            odb_nodes = sum(len(inst.nodes) for inst in odb.rootAssembly.instances.values())
-            odb_elems = sum(len(inst.elements) for inst in odb.rootAssembly.instances.values())
-            odb_elems_inc = 0
-            odb_elems_mat = 0
-            for inst in odb.rootAssembly.instances.values():
-                if 'OR' in inst.elementSets.keys():
-                    odb_elems_inc += len(inst.elementSets['OR'].elements)
-                if 'MATRICE' in inst.elementSets.keys():
-                    odb_elems_mat += len(inst.elementSets['MATRICE'].elements)
+            if job_data is not None:
+                data[job] = job_data
+                extracted_now += 1
+                _write_json_atomic(json_path, data)
 
-            job_data = {
-                'source': 'odb',
-                'source_dir': rdir,
-                'lc': lc,
-                'r_nm': r_nm,
-                'meta': meta,
-                'odb_mesh': {
-                    'nodes': odb_nodes,
-                    'elements': odb_elems,
-                    'elements_inc': odb_elems_inc,
-                    'elements_mat': odb_elems_mat,
-                },
-                'sta': parse_sta(os.path.join(rdir, job + '.sta')),
-                'msg': parse_msg(os.path.join(rdir, job + '.msg')),
-                'dat': parse_dat(os.path.join(rdir, job + '.dat')),
-                'k_eff': None,
-                'q_x0': None,
-                'q_x1': None,
-                'homog_profile_inc': [],
-                'homog_profile_mat': [],
-                'steps': {},
-            }
+    if not os.path.exists(json_path):
+        _write_json_atomic(json_path, data)
 
-            if 'HOMOG_X' in odb.steps.keys():
-                fr = odb.steps['HOMOG_X'].frames[-1]
-                rfl_key = None
-                for cand in ('RFL11', 'RFL'):
-                    if cand in fr.fieldOutputs.keys():
-                        rfl_key = cand
-                        break
-                if rfl_key is not None:
-                    nsets = odb.rootAssembly.nodeSets
-                    for sname, out_k in (('X0', 'q_x0'), ('X1', 'q_x1')):
-                        if sname in nsets.keys():
-                            sub = fr.fieldOutputs[rfl_key].getSubset(region=nsets[sname])
-                            job_data[out_k] = sum(_scalar_val(v) for v in sub.values)
-                    if job_data['q_x1'] is not None:
-                        job_data['k_eff'] = abs(job_data['q_x1']) / (lc * 1.0)
-                    elif job_data['q_x0'] is not None:
-                        job_data['k_eff'] = abs(job_data['q_x0']) / (lc * 1.0)
-
-                h_nt = _extract_frame_nt(fr, geom)
-                if h_nt is not None:
-                    job_data['homog_profile_inc'] = h_nt['profile_inc']
-                    job_data['homog_profile_mat'] = h_nt['profile_mat']
-
-            t_offset = 0.0
-            for sname in ('TTM', 'DIFFUSION'):
-                if sname not in odb.steps.keys():
-                    continue
-                step = odb.steps[sname]
-                frames_out = []
-                last_step_t = 0.0
-                for fr in step.frames:
-                    nt_stats = _extract_frame_nt(fr, geom)
-                    if nt_stats is None:
-                        continue
-                    t_step = float(fr.frameValue)
-                    last_step_t = t_step
-                    te_mean, te_max = _extract_sdv_stats(fr, 'SDV1')
-                    g_mean, g_max = _extract_sdv_stats(fr, 'SDV2')
-                    s_mean, s_max = _extract_sdv_stats(fr, 'SDV3')
-                    ke_mean, ke_max = _extract_sdv_stats(fr, 'SDV4')
-
-                    rec = {
-                        'time': t_step,
-                        'time_total': t_offset + t_step,
-                        'te_mean': te_mean,
-                        'te_max': te_max,
-                        'g_ep_mean': g_mean,
-                        'g_ep_max': g_max,
-                        's_laser_mean': s_mean,
-                        'ke_mean': ke_mean,
-                        'ke_max': ke_max,
-                    }
-                    rec.update(nt_stats)
-                    frames_out.append(rec)
-                job_data['steps'][sname] = frames_out
-                t_offset += last_step_t
-
-            odb.close()
-            data[job] = job_data
-
-    out_abs = os.path.abspath(out_dir)
-    if not os.path.exists(out_abs):
-        os.makedirs(out_abs)
-    json_path = os.path.join(out_abs, JSON_NAME)
-    with open(json_path, 'w') as f:
-        json.dump(data, f, indent=2)
-    print('Extracted %d ODBs to %s' % (len(data), json_path))
+    print('Extraction summary: %d total saved (%d newly extracted, %d failed) -> %s' % (
+        len(data), extracted_now, len(failed_jobs), json_path))
+    if failed_jobs:
+        print('Failed ODBs: %s' % ', '.join(j for j, _ in failed_jobs))
 
 
 # =====================================================================
@@ -2017,12 +2228,18 @@ if __name__ == '__main__':
                         help='Output directory for JSON, report, CSV, and PNGs')
     parser.add_argument('--extract', action='store_true',
                         help='Extract ODBs to JSON (run with abaqus python)')
+    parser.add_argument('--local-copy', action='store_true',
+                        help='Stage each .odb in local temp storage before reading (for network drives)')
+    parser.add_argument('--resume', action='store_true',
+                        help='Skip jobs already present in extracted_lumped_refinement.json')
     parser.add_argument('--plot', action='store_true',
                         help='Analyze and plot extracted results with matplotlib')
     parser.add_argument('--no-show', action='store_true',
                         help='Save figures without opening interactive plot windows')
     args = parser.parse_args()
     if args.extract:
-        extract_all(dirs=args.dirs, baseline_dir=args.baseline_dir, out_dir=args.out_dir)
+        extract_all(dirs=args.dirs, baseline_dir=args.baseline_dir,
+                    out_dir=args.out_dir, local_copy=args.local_copy,
+                    resume=args.resume)
     if args.plot:
         plot_all(out_dir=args.out_dir, baseline_csv=args.baseline_csv, show=not args.no_show)
